@@ -1,6 +1,6 @@
 {
   "name": "futrumi-mcp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "description": "MCP server exposing Futrumi restaurant recommendations to Claude, ChatGPT, and Codex.",
   "type": "module",
