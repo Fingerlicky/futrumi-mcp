@@ -346,6 +346,14 @@ export function currentTimeLine(now: Date = new Date()): string {
   return `Aktuální čas: ${formatted}.`;
 }
 
+/** The backend answers from its own instructions, so it needs the date and the location said there. */
+export function appBackendInstructions(screen: string | null | undefined, hasLocation: boolean): string {
+  const location = hasLocation
+    ? "Přibližnou polohu uživatele nástroje znají, bez zadaného místa hledají kolem něj."
+    : "Polohu uživatele neznáme.";
+  return backendInstructionsWithScreen(screen, `${APP_BACKEND_INSTRUCTIONS}\n\n${currentTimeLine()} ${location}`);
+}
+
 function locationLine(location: { latitude: number; longitude: number }): string {
   const { latitude, longitude } = roughLocation(location);
   return `Přibližná poloha uživatele: ${latitude.toFixed(2)}, ${longitude.toFixed(2)}. Použij ji jako výchozí místo hledání.`;
@@ -403,10 +411,9 @@ export function buildSessionConfig(context: LiveClientContext): MediaSessionConf
       type: "responses",
       responses: {
         model: process.env.LIVE_BACKEND_MODEL?.trim() || "gpt-6-luna",
-        instructions: backendInstructionsWithScreen(
-          context.screen,
-          forApp ? APP_BACKEND_INSTRUCTIONS : BACKEND_INSTRUCTIONS,
-        ),
+        instructions: forApp
+          ? appBackendInstructions(context.screen, Boolean(context.location))
+          : backendInstructionsWithScreen(context.screen),
         tools: forApp ? APP_LIVE_TOOLS : LIVE_TOOLS,
         tool_choice: "auto",
         parallel_tool_calls: false,

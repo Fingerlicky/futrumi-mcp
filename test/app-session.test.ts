@@ -169,6 +169,13 @@ test("an older app keeps its greeting, its screen instructions and its tools dur
   assert.match((output.item as { output: string }).output, /unknown_ids/);
 });
 
+test("the backend knows what day it is and whether it knows the location", async () => {
+  await startCall();
+  assert.match(String(backend().instructions), /Aktuální čas: .*20\d\d.*Polohu uživatele neznáme/);
+  await post(`/live/session/${SESSION_ID}/context`, { screen: "Hlavní obrazovka." });
+  assert.match(JSON.stringify(sent("session.update")[0]), /Aktuální čas/);
+});
+
 test("only a rough location leaves the server", async () => {
   await startCall({ location: { latitude: 49.195123, longitude: 16.606789, accuracy: 5 } });
   const input = JSON.stringify(session().input);

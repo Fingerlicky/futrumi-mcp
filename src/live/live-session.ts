@@ -3,7 +3,7 @@ import type { LiveCreateResponse } from "openai/resources/live/live";
 import type { ConnectClientEvent, ConnectServerEvent } from "openai/resources/live/sideband/sideband";
 import { SidebandWS } from "openai/resources/live/sideband/ws";
 
-import { APP_BACKEND_INSTRUCTIONS, appGreetingText, writtenQuestionText } from "./app-instructions.js";
+import { appGreetingText, writtenQuestionText } from "./app-instructions.js";
 import { type JsonRecord, type ToolContext } from "./tools.js";
 import {
   capToolPayload,
@@ -18,8 +18,8 @@ import {
   type LiveSessionRecord,
 } from "./tool-session.js";
 import {
+  appBackendInstructions,
   backendInstructionsWithScreen,
-  BACKEND_INSTRUCTIONS,
   buildSessionConfig,
   greetingText,
   screenContextLine,
@@ -176,10 +176,9 @@ export class LiveConciergeSession implements LiveSessionRecord {
             delegation: {
               type: "responses",
               responses: {
-                instructions: backendInstructionsWithScreen(
-                  screen,
-                  this.state.usesAppTools ? APP_BACKEND_INSTRUCTIONS : BACKEND_INSTRUCTIONS,
-                ),
+                instructions: this.state.usesAppTools
+                  ? appBackendInstructions(screen, typeof this.state.context.latitude === "number")
+                  : backendInstructionsWithScreen(screen),
               },
             },
           },
