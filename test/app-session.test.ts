@@ -215,6 +215,18 @@ test("a greeting that has not got through yet never follows a question", async (
   assert.equal(sent("session.commentary.append").length, 1);
 });
 
+test("a question tapped before the call opens takes the place of the greeting", async () => {
+  await post("/live/session", { sdp: "v=0", client: "ios", app_tools: 2, question: "kam na rande" });
+  await until(() => sideband, "the sideband");
+  refusedAppends = 1;
+  await post(`/live/session/${SESSION_ID}/question`, { text: "Co se děje na svátky?" });
+  await until(() => sent("session.instructions.append").length === 1, "the refused question");
+  send({ type: "session.started", session: { id: SESSION_ID } });
+  await until(() => sent("session.instructions.append").length === 2, "the question again");
+  assert.match(String(sent("session.instructions.append")[1]?.content), /Co se děje na svátky\?/);
+  assert.equal(sent("session.commentary.append").length, 0);
+});
+
 test("a question tapped during the call reaches the model", async () => {
   await startCall();
   const response = await post(`/live/session/${SESSION_ID}/question`, { text: "Co se děje na svátky?" });

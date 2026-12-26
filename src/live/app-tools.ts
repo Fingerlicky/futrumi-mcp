@@ -208,10 +208,16 @@ export const APP_CLIENT_TOOL_NAMES = new Set(APP_CLIENT_TOOLS.map((tool) => tool
 const GET_BUSINESS_DESCRIPTION =
   "Detail podniku: kdo ho doporučuje a proč, co si tam dát, kde je. Otevírací dobu z něj neříkej, na tu je check_opening.";
 
+const APP_PLACE_DESCRIPTION =
+  'Město, čtvrť nebo kraj, např. "Brno" nebo "Jihomoravský kraj". Pro celou republiku „Česko“, vynech pro okolí uživatele.';
+
 /** Without coordinates, which the model could only make up. The server fills in the rough ones it has. */
 function forApp(tool: FunctionTool): FunctionTool {
   const { properties, ...parameters } = tool.parameters as { properties?: JsonRecord } & JsonRecord;
   const { latitude: _latitude, longitude: _longitude, ...kept } = properties ?? {};
+  if (tool.name === "top_businesses") {
+    kept.locationQuery = { type: "string", description: APP_PLACE_DESCRIPTION };
+  }
   return {
     ...tool,
     ...(tool.name === "get_business" ? { description: GET_BUSINESS_DESCRIPTION } : {}),

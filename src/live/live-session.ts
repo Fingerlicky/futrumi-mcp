@@ -118,7 +118,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
     this.ws.on("event", (event) => this.handleEvent(event));
     this.ws.on("error", (error) => {
       // Errors of the session come as events too, those are logged there
-      if (!error.error) this.log(`sideband error (${error.name})`);
+      if (!error.error) this.log(`sideband error (${error.message})`);
     });
     this.ws.on("close", (code, reason) => {
       this.log(`sideband closed (${code} ${reason || "-"})`);
@@ -202,6 +202,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
 
   ask(question: string): void {
     this.log(`written question (${question.length} chars)`);
+    // Asked before the call has opened, it takes the place of the greeting
+    this.greetingRequestedAt ??= Date.now();
     void this.say("session.instructions.append", writtenQuestionText(question));
   }
 
