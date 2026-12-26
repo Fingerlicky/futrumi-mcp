@@ -6,6 +6,7 @@ import test, { after, afterEach, before, beforeEach } from "node:test";
 
 import { WebSocketServer, type WebSocket } from "ws";
 
+import { appGreetingText } from "../src/live/app-instructions.js";
 import { APP_LIVE_TOOLS, withRoughDistances } from "../src/live/app-tools.js";
 import { liveRoutes } from "../src/live/routes.js";
 import { getLiveSession, ToolSessionState } from "../src/live/tool-session.js";
@@ -53,8 +54,8 @@ function answer(message: Message): void {
   send({ type: reply, client_event_id: message.event_id, start_ms: 0, end_ms: 0 });
 }
 
-async function until<T>(value: () => T | undefined | null | false, what: string): Promise<T> {
-  for (let i = 0; i < 300; i += 1) {
+async function until<T>(value: () => T | undefined | null | false, what: string, timeout = 3000): Promise<T> {
+  for (let i = 0; i < timeout / 10; i += 1) {
     const found = value();
     if (found) return found;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -75,6 +76,16 @@ async function startCall(extra: Message = {}): Promise<void> {
   await until(() => sideband, "the sideband");
   send({ type: "session.started", session: { id: SESSION_ID } });
 }
+
+const callTool = (callId: string, name: string, args: Message) =>
+  send({
+    type: "response.event",
+    delegation_id: "d1",
+    event: {
+      type: "response.output_item.done",
+      item: { type: "function_call", call_id: callId, name, arguments: JSON.stringify(args) },
+    },
+  });
 
 const sent = (type: string) => received.filter((message) => message.type === type);
 
@@ -139,6 +150,23 @@ test("the app gets its own tools and instructions, an older one keeps what it ha
   await startCall({ app_tools: undefined });
   assert.deepEqual(toolNames(), LIVE_TOOLS.map((tool) => tool.name));
   assert.match(String(backend().instructions), /present_choices/);
+  assert.doesNotMatch(JSON.stringify(session()), /umělá inteligence a nezapíráš|show_results/);
+});
+
+test("an older app keeps its greeting, its screen instructions and its tools during the call", async () => {
+  await startCall({ app_tools: undefined });
+  const greeting = await until(() => sent("session.commentary.append")[0], "the greeting");
+  const appGreetings = new Set([0, 0.25, 0.5, 0.75].map((share) => appGreetingText(() => share)));
+  assert.ok(!appGreetings.has(String(greeting.content)));
+
+  await post(`/live/session/${SESSION_ID}/context`, { screen: "Detail podniku Domovina (business_id domovina)." });
+  const update = JSON.stringify(sent("session.update")[0]);
+  assert.match(update, /present_choices/);
+  assert.doesNotMatch(update, /show_results/);
+
+  callTool("c1", "open_business", { business_id: "nikdy-nevidene" });
+  const output = await until(() => sent("response.item.create")[0], "the tool output");
+  assert.match((output.item as { output: string }).output, /unknown_ids/);
 });
 
 test("only a rough location leaves the server", async () => {
@@ -152,29 +180,39 @@ test("only a rough location leaves the server", async () => {
 test("the call opens with a greeting, or with the answer to a written question", async () => {
   await startCall();
   await until(() => sent("session.commentary.append").length === 1, "the greeting");
-  assert.equal(sent("session.thinking.append").length, 0);
+  assert.equal(sent("session.instructions.append").length, 0);
   sideband?.close();
   await until(() => !getLiveSession(SESSION_ID), "the first session to end");
 
   sideband = null;
   received = [];
   await startCall({ question: "kam na rande" });
-  await until(() => sent("session.thinking.append").length === 1, "the question");
-  assert.match(String(sent("session.thinking.append")[0]?.content), /"kam na rande"/);
+  await until(() => sent("session.instructions.append").length === 1, "the question");
+  assert.match(String(sent("session.instructions.append")[0]?.content), /"kam na rande"/);
   assert.equal(sent("session.commentary.append").length, 0);
 });
 
-test("a question that came before the audio is asked again", async () => {
-  refusedAppends = 1;
+test("a question that came before the audio is asked again until it gets through", async () => {
+  refusedAppends = 5;
   await startCall({ question: "Phở do 250 korun" });
-  await until(() => sent("session.thinking.append").length === 2, "the second attempt");
+  await until(() => sent("session.instructions.append").length === 6, "the attempt that gets through", 5000);
+});
+
+test("a greeting that has not got through yet never follows a question", async () => {
+  refusedAppends = 1;
+  await startCall();
+  await until(() => sent("session.commentary.append").length === 1, "the refused greeting");
+  await post(`/live/session/${SESSION_ID}/question`, { text: "Co se děje na svátky?" });
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(sent("session.instructions.append").length, 1);
+  assert.equal(sent("session.commentary.append").length, 1);
 });
 
 test("a question tapped during the call reaches the model", async () => {
   await startCall();
   const response = await post(`/live/session/${SESSION_ID}/question`, { text: "Co se děje na svátky?" });
   assert.equal(response.status, 204);
-  const append = await until(() => sent("session.thinking.append")[0], "the question");
+  const append = await until(() => sent("session.instructions.append")[0], "the question");
   assert.match(String(append.content), /Co se děje na svátky\?/);
 
   const empty = await post(`/live/session/${SESSION_ID}/question`, { text: "  " });
@@ -184,20 +222,43 @@ test("a question tapped during the call reaches the model", async () => {
 test("the app answers its tool and the model gets exactly that", async () => {
   await startCall();
   const result = { shown: [{ business_id: "domovina", distance: "400 m", price: "240 Kč" }] };
-  send({
-    type: "response.event",
-    delegation_id: "d1",
-    event: {
-      type: "response.output_item.done",
-      item: { type: "function_call", call_id: "c1", name: "show_results", arguments: '{"items":[{"business_id":"domovina"}]}' },
-    },
-  });
+  callTool("c1", "show_results", { items: [{ business_id: "domovina" }] });
   const posted = await post(`/live/session/${SESSION_ID}/client-result`, { call_id: "c1", result });
   assert.equal(posted.status, 204);
 
   const output = await until(() => sent("response.item.create")[0], "the tool output");
   assert.deepEqual(JSON.parse((output.item as { output: string }).output), result);
   await until(() => sent("response.create").length === 1, "the model to go on");
+});
+
+test("the goodbye does not wait for the app", async () => {
+  await startCall();
+  callTool("c1", "end_call", {});
+  await until(() => sent("response.create").length === 1, "the model to go on");
+});
+
+test("results nobody asked for are not kept", async () => {
+  const state = new ToolSessionState({}, null, true);
+  for (let index = 0; index < 20; index += 1) state.deliverClientResult(`c${index}`, { index });
+  assert.deepEqual(await state.execute("show_results", {}, { callId: "c19" }), { index: 19 });
+
+  await startCall();
+  const oversized = await post(`/live/session/${SESSION_ID}/client-result`, { call_id: "c1", result: { text: "a".repeat(300_000) } });
+  assert.equal(oversized.status, 413);
+});
+
+test("the model is not offered to make coordinates up", async () => {
+  for (const tool of APP_LIVE_TOOLS) assert.doesNotMatch(JSON.stringify(tool.parameters), /"latitude"|"longitude"/, tool.name);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("[]", { status: 200 });
+  try {
+    const state = new ToolSessionState({}, null, true);
+    const result = JSON.stringify(await state.execute("find_recommendations_near", { locationQuery: "Nikdeves" }));
+    assert.match(result, /Nikdeves/);
+    assert.doesNotMatch(result, /latitude/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("a new screen keeps the instructions of the app", async () => {
@@ -217,21 +278,23 @@ test("what was said, written, searched or on the screen never gets to the logs",
   });
   send({ type: "session.input_transcript.delta", delta: "tajná slova uživatele" });
   send({ type: "session.output_transcript.delta", delta: "tajná odpověď" });
-  send({
-    type: "response.event",
-    delegation_id: "d1",
-    event: {
-      type: "response.output_item.done",
-      item: { type: "function_call", call_id: "c1", name: "search_menus", arguments: '{"query":"tajné phở"}' },
-    },
+  send({ type: "error", error: { type: "invalid_request_error", code: "invalid_value", message: "Invalid value: tajná otázka" } });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => Promise.reject(new Error("tajná adresa"));
+  callTool("c0", "search_recommendations", { query: "tajná chuť" });
+  await until(() => sent("response.create").length === 1, "the failed tool").finally(() => {
+    globalThis.fetch = realFetch;
   });
+  callTool("c1", "search_menus", { query: "tajné phở" });
   await post(`/live/session/${SESSION_ID}/client-result`, { call_id: "c1", result: { items: ["tajný výsledek"] } });
   await post(`/live/session/${SESSION_ID}/context`, { screen: "Detail podniku Tajný (business_id tajny)." });
   send({ type: "session.closed", reason: "client", usage: {} });
   await until(() => !getLiveSession(SESSION_ID), "the session to end");
 
   const all = logs.join("\n");
+  assert.match(all, /tool search_recommendations failed/);
   assert.match(all, /tool search_menus/);
+  assert.match(all, /invalid_request_error\/invalid_value/);
   assert.match(all, /closed reason=client/);
   assert.doesNotMatch(all, /tajn/i);
   assert.doesNotMatch(all, /49\.|16\.6/);

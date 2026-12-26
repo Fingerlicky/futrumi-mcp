@@ -1,4 +1,5 @@
 import { Hono, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import OpenAI from "openai";
 import { z } from "zod";
@@ -22,6 +23,8 @@ import { LIVE_TOOL_NAMES } from "./tools.js";
 
 const SCREEN_MAX_CHARS = 600;
 const QUESTION_MAX_CHARS = 300;
+/** An offer has a few kB and results over 12 000 characters are refused anyway. */
+const BODY_MAX_BYTES = 256 * 1024;
 
 const sessionRequestSchema = z
   .object({
@@ -46,6 +49,10 @@ const sessionRequestSchema = z
   .refine((body) => body.provider !== "openai" || Boolean(body.sdp), {
     message: 'sdp is required when provider is "openai".',
     path: ["sdp"],
+  })
+  .refine((body) => body.provider !== "gemini" || !body.question, {
+    message: "question is only for the openai provider.",
+    path: ["question"],
   });
 
 const contextRequestSchema = z.object({
@@ -105,6 +112,7 @@ liveRoutes.use("/live/*", async (c, next) => {
 
 liveRoutes.use("/live/session", requireAccessCode);
 liveRoutes.use("/live/session/*", requireAccessCode);
+liveRoutes.use("/live/session/*", bodyLimit({ maxSize: BODY_MAX_BYTES }));
 
 liveRoutes.get("/live/demo", (c) => c.html(DEMO_PAGE));
 
@@ -180,7 +188,7 @@ liveRoutes.post("/live/session", async (c) => {
         return c.json({ error: "Too many concurrent sessions.", detail: error.message }, 429);
       }
       const detail = error instanceof Error ? error.message : String(error);
-      console.error("[live] gemini session create failed", error);
+      console.error(`[live] gemini session create failed (${error instanceof Error ? error.name : "unknown"})`);
       return c.json({ error: "Live session creation failed.", detail }, 502);
     }
   }
@@ -198,14 +206,14 @@ liveRoutes.post("/live/session", async (c) => {
       return c.json({ error: "Too many concurrent sessions.", detail: error.message }, 429);
     }
     if (error instanceof OpenAI.APIError) {
-      console.error(`[live] session create failed ${error.status ?? "?"}: ${error.message}`);
+      console.error(`[live] session create failed ${error.status ?? "?"} ${error.code ?? error.type ?? ""}`);
       return c.json(
         { error: "Live session creation failed.", detail: error.message },
         upstreamStatus(error.status),
       );
     }
     const detail = error instanceof Error ? error.message : String(error);
-    console.error("[live] session create failed", error);
+    console.error(`[live] session create failed (${error instanceof Error ? error.name : "unknown"})`);
     return c.json({ error: "Live session creation failed.", detail }, 502);
   }
 });

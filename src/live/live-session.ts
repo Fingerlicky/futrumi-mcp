@@ -28,7 +28,8 @@ import {
 } from "./session-config.js";
 
 const ACK_TIMEOUT_MS = 4000;
-const APPEND_ATTEMPTS = 4;
+// A phone on a slow network may take this long to bring the audio up.
+const APPEND_DEADLINE_MS = 15_000;
 const APPEND_RETRY_MS = 500;
 
 /**
@@ -51,6 +52,17 @@ interface PendingAck {
   resolve: () => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+/** Without the message, which can quote what the user said or asked. */
+class LiveRefusal extends Error {
+  /** Live refuses appends until the audio of the call flows. */
+  readonly isTooEarly: boolean;
+
+  constructor(error: { type?: string | null; code?: string | null; param?: string | null; message?: string | null }) {
+    super([error.type, error.code, error.param].filter(Boolean).join("/") || "unknown");
+    this.isTooEarly = `${error.code} ${error.message}`.includes("context_injection_incomplete");
+  }
 }
 
 function asRecord(value: unknown): JsonRecord | null {
@@ -88,6 +100,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
   private greetingRequestedAt: number | null = null;
   private greetingSpoken = false;
   private ackSeq = 0;
+  /** Only the latest thing to say is repeated, or a late greeting would follow a question. */
+  private speechSeq = 0;
   private closed = false;
 
   private constructor(
@@ -103,7 +117,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
     this.ws = new SidebandWS(openaiClient(), { session_id: id });
     this.ws.on("event", (event) => this.handleEvent(event));
     this.ws.on("error", (error) => {
-      console.error(`[live ${this.shortId}] sideband error`, error, error.error ?? "");
+      // Errors of the session come as events too, those are logged there
+      if (!error.error) this.log(`sideband error (${error.name})`);
     });
     this.ws.on("close", (code, reason) => {
       this.log(`sideband closed (${code} ${reason || "-"})`);
@@ -188,7 +203,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
 
   ask(question: string): void {
     this.log(`written question (${question.length} chars)`);
-    void this.append("session.thinking.append", writtenQuestionText(question));
+    void this.say("session.instructions.append", writtenQuestionText(question));
   }
 
   close(): void {
@@ -241,21 +256,22 @@ export class LiveConciergeSession implements LiveSessionRecord {
     console.log(`[live ${this.shortId}] ${message}`);
   }
 
-  /** Repeated when it comes before the audio of the call, which is when Live refuses it. */
-  private async append(
-    type: "session.commentary.append" | "session.thinking.append",
+  /** Repeated while it comes before the audio of the call, which is when Live refuses it. */
+  private async say(
+    type: "session.commentary.append" | "session.instructions.append",
     content: string,
   ): Promise<void> {
-    for (let attempt = 1; attempt <= APPEND_ATTEMPTS && !this.closed; attempt += 1) {
+    const speech = (this.speechSeq += 1);
+    const deadline = Date.now() + APPEND_DEADLINE_MS;
+    while (!this.closed && speech === this.speechSeq && Date.now() < deadline) {
       const eventId = `append-${(this.ackSeq += 1)}`;
       try {
         await this.sendAndAwaitAck({ type, event_id: eventId, delegation_id: null, content }, eventId);
         this.log(`${type} acked`);
         return;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.log(`${type} failed (${message})`);
-        if (!message.includes("context_injection_incomplete")) return;
+        this.log(`${type} failed (${error instanceof Error ? error.message : "unknown"})`);
+        if (!(error instanceof LiveRefusal && error.isTooEarly)) return;
         await new Promise((resolve) => setTimeout(resolve, APPEND_RETRY_MS));
       }
     }
@@ -270,7 +286,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
       return;
     }
     this.log("greeting requested");
-    void this.append("session.commentary.append", this.state.usesAppTools ? appGreetingText() : greetingText());
+    void this.say("session.commentary.append", this.state.usesAppTools ? appGreetingText() : greetingText());
   }
 
   private noteGreetingSpoken(): void {
@@ -290,6 +306,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
         this.noteGreetingSpoken();
         return;
       case "session.commentary.appended":
+      case "session.instructions.appended":
       case "session.thinking.appended":
         this.settleAck(event.client_event_id, null);
         return;
@@ -301,10 +318,10 @@ export class LiveConciergeSession implements LiveSessionRecord {
         return;
       case "error": {
         const clientEventId = event.client_event_id ?? event.error.client_event_id;
-        const detail = `${event.error.type}/${event.error.code}: ${event.error.message}${event.error.param ? ` (param ${event.error.param})` : ""}`;
-        const claimed = this.settleAck(clientEventId, new Error(detail));
+        const refusal = new LiveRefusal(event.error);
+        const claimed = this.settleAck(clientEventId, refusal);
         if (!claimed) {
-          this.log(`error ${detail}${clientEventId ? ` (client_event_id ${clientEventId})` : ""}`);
+          this.log(`error ${refusal.message}${clientEventId ? ` (client_event_id ${clientEventId})` : ""}`);
         }
         return;
       }
@@ -313,7 +330,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
         this.dispose();
         return;
       case "info":
-        this.log(`info ${event.code}: ${event.message}`);
+        this.log(`info ${event.code}`);
         return;
       default:
         break;
@@ -325,7 +342,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
     // parallel_tool_calls is off, so one call runs at a time; the chain keeps the
     // result/continue pair for each call from interleaving with the next one.
     this.toolQueue = this.toolQueue.then(() => this.executeCall(call)).catch((error) => {
-      console.error(`[live ${this.shortId}] tool chain error`, error);
+      console.error(`[live ${this.shortId}] tool chain error (${error instanceof Error ? error.name : "unknown"})`);
     });
   }
 

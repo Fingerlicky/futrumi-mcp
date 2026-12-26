@@ -139,7 +139,8 @@ slyšitelné odpovědi je o ~2 s pomalejší.
 
 Pozdrav je vázaný na tok médií: dokud WebRTC spojení klienta nestojí, model
 nemluví a append skončí chybou `context_injection_incomplete`, server ho proto
-několikrát zopakuje. V logu jsou k tomu řádky `greeting requested`,
+opakuje až 15 s. Napsaný dotaz jde přes `session.instructions.append` a pozdrav,
+který ještě nezazněl, zruší. V logu jsou k tomu řádky `greeting requested`,
 `session.commentary.append acked` a
 `greeting spoken (+Xms)`.
 
@@ -372,7 +373,7 @@ Na výsledek se čeká 30 s. Výsledek nad 12 000 znaků se modelu nepošle.
 | `open_screen`, `set_map` | co se otevřelo nebo nastavilo |
 | `plan_route` | zastávky po cestě |
 | `start_navigation`, `prepare_call`, `prepare_calendar_event` | jestli je to připravené k potvrzení |
-| `end_call` | nic, appka po rozloučení zavěsí |
+| `end_call` | nic neposílej, server na výsledek nečeká; appka po rozloučení zavěsí |
 
 Co Futrumi umí a kde to v appce je, stojí v `APP_GUIDE`. Po nové funkci v appce ho
 doplň, novou verzi appky to nepotřebuje.
@@ -380,4 +381,4 @@ doplň, novou verzi appky to nepotřebuje.
 ## Soukromí
 
 Server nikam nezapisuje, co kdo řekl, napsal, hledal nebo má na obrazovce, ani
-polohu. V logu jsou jen názvy nástrojů, velikosti a časy.
+polohu. V logu jsou jen názvy nástrojů, velikosti, časy a kódy chyb.
