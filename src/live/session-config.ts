@@ -1,5 +1,11 @@
 import type { BuiltInVoice, InitialItem, MediaSessionConfig } from "openai/resources/live/live";
 
+import {
+  APP_BACKEND_INSTRUCTIONS,
+  APP_FRONTEND_INSTRUCTIONS,
+} from "./app-instructions.js";
+import { APP_LIVE_TOOLS, APP_TOOLS_VERSION } from "./app-tools.js";
+import { GASTRO_ALLUSIONS, TONE_RULES } from "./tone.js";
 import { LIVE_TOOLS } from "./tools.js";
 
 export const BUILT_IN_VOICES = [
@@ -66,37 +72,28 @@ export function resolveGeminiVoice(voice: string | undefined): string {
 
 export interface LiveClientContext {
   voice?: string;
-  location?: { latitude: number; longitude: number; accuracy?: number };
+  location?: { latitude: number; longitude: number };
   locale?: string;
   client?: "ios" | "web";
   screen?: string;
+  /** Version of the tools the app answers itself; older apps send none. */
+  appTools?: number;
+  /** Written in the search or tapped, so the call opens with its answer. */
+  question?: string;
 }
 
-const TONE_RULES = `Jak mluvíš (tón Futrumi):
-- Jako kámoš z gastra u piva, ne jako informační kancelář. Tykáš, mluvíš krátce a hovorově, ale ne jako parodie.
-- Nejsi expert, experti jsou lidi z gastra. Říkej, kdo co doporučil a proč, ne svůj názor.
-- Konkrétně: jmenuj jídlo nebo detail z doporučení místo obecných přídavných jmen.
-- Pozitivně a upřímně. Nikdy nehejtuj podnik ani konkurenci, nesrovnávej hvězdičky ani hodnocení.
-- Žádné floskule („kultovní podnik“, „výbuch chutí“, „gastro zážitek“) a žádná úřední slova („pokrmy“, „ochutnejte“).
-- Pohlaví uživatele neznáš: vyhýbej se rodovým tvarům u něj („dal/dala“, „sám/sama“) a formuluj neutrálně („poskládáš si“).
-- Chuť se pojí s „na co“: „Na co máš chuť?“, nikdy „Kam máš chuť?“. Úvodní i čekací fráze střídej, ať to není monotónní.`;
+export function usesAppTools(context: LiveClientContext): boolean {
+  return (context.appTools ?? 0) >= APP_TOOLS_VERSION;
+}
 
-/**
- * A nod to Czech gastro TV, not a quotation: short, rare, and never aimed at a
- * place, an expert or the user — the originals are often put-downs.
- */
-const GASTRO_ALLUSIONS = `Narážky na gastro legendy (koření, ne hlavní chod):
-- Nejvýš jedna za celý hovor a jen v situaci ze seznamu níže. Když si nejsi jistý, nepoužij žádnou.
-- Vždy až po věcné odpovědi, jednou krátkou větou, formou „jak by řekl…“. Nenapodobuj hlas ani nevydávej za jejich doporučení.
-- Nikdy na úkor podniku, experta ani uživatele a nikdy nic vulgárního.
-- Kdy a co:
-  - Podnik má zavřeno a nabízíš jiný: „Jak říká Babica: když nemáš tenhle, dej tam jinej.“
-  - Uživatel něco nejí: „Kdo nemá rád koriandr, ten si ho tam nedá, není přece blázen.“ (Babica o rozinkách)
-  - Obyčejné jídlo poctivě udělané: „Hospoda není Apollo 13, tady prostě dobře vaří.“ (Pohlreich)
-  - Nabídl jsi moc možností: „Nebudu ti předčítat Vojnu a mír, vyber si z těch dvou.“ (Pohlreich o jídelních lístcích)
-  - Uživatel řeší, jestli je to zdravé: „Jak říká Pohlreich: hlavně ať je to dobrý.“
-  - Omlouváš se za dlouhý výčet: „Pardon, sypu to na tebe jak Babica.“
-  - Uživatel ti jasně zadá úkol: „Ano, šéfe!“`;
+/** Two decimals are about a kilometre: enough to search around, too little to find the user. */
+export function roughLocation(location: { latitude: number; longitude: number }): {
+  latitude: number;
+  longitude: number;
+} {
+  const round = (value: number) => Math.round(value * 100) / 100;
+  return { latitude: round(location.latitude), longitude: round(location.longitude) };
+}
 
 const FRONTEND_INSTRUCTIONS = `Jsi Futrumi, hlasový průvodce českým a slovenským gastrem. Mluvíš jako kamarád z branže, který ví, kam se chodí jíst.
 Mluv přirozeně, krátce a věcně, nespěchej. Žádné marketingové fráze, žádné "úžasný zážitek" ani "kulinářská cesta". No Bullshit.
@@ -216,10 +213,12 @@ export function screenContextLine(screen: string): string {
   return `${SCREEN_CONTEXT_PREFIX} ${screen.trim()}`;
 }
 
-export function backendInstructionsWithScreen(screen: string | null | undefined): string {
+export function backendInstructionsWithScreen(
+  screen: string | null | undefined,
+  instructions: string = BACKEND_INSTRUCTIONS,
+): string {
   const trimmed = screen?.trim();
-  if (!trimmed) return BACKEND_INSTRUCTIONS;
-  return `${BACKEND_INSTRUCTIONS}\n\n${screenContextLine(trimmed)}`;
+  return trimmed ? `${instructions}\n\n${screenContextLine(trimmed)}` : instructions;
 }
 
 /**
@@ -347,17 +346,15 @@ export function currentTimeLine(now: Date = new Date()): string {
   return `Aktuální čas: ${formatted}.`;
 }
 
+function locationLine(location: { latitude: number; longitude: number }): string {
+  const { latitude, longitude } = roughLocation(location);
+  return `Přibližná poloha uživatele: ${latitude.toFixed(2)}, ${longitude.toFixed(2)}. Použij ji jako výchozí místo hledání.`;
+}
+
 function clientContextLines(context: LiveClientContext): string[] {
   const parts: string[] = [];
   if (context.location) {
-    const { latitude, longitude, accuracy } = context.location;
-    const accuracyPart =
-      typeof accuracy === "number" && Number.isFinite(accuracy)
-        ? ` (přesnost ~${Math.round(accuracy)} m)`
-        : "";
-    parts.push(
-      `Poloha uživatele: ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracyPart}. Použij ji jako výchozí místo hledání.`,
-    );
+    parts.push(locationLine(context.location));
   }
   if (context.locale) parts.push(`Jazyk zařízení: ${context.locale}.`);
   parts.push(currentTimeLine());
@@ -379,14 +376,7 @@ function initialItems(context: LiveClientContext): InitialItem[] {
   const items: InitialItem[] = [];
   const parts: string[] = [];
   if (context.location) {
-    const { latitude, longitude, accuracy } = context.location;
-    const accuracyPart =
-      typeof accuracy === "number" && Number.isFinite(accuracy)
-        ? ` (přesnost ~${Math.round(accuracy)} m)`
-        : "";
-    parts.push(
-      `Poloha uživatele: ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracyPart}. Použij ji jako výchozí místo hledání.`,
-    );
+    parts.push(locationLine(context.location));
   }
   if (context.locale) parts.push(`Jazyk zařízení: ${context.locale}.`);
   parts.push(currentTimeLine());
@@ -402,9 +392,10 @@ function initialItems(context: LiveClientContext): InitialItem[] {
 
 export function buildSessionConfig(context: LiveClientContext): MediaSessionConfig {
   const input = initialItems(context);
+  const forApp = usesAppTools(context);
   return {
     model: "gpt-live-1",
-    instructions: FRONTEND_INSTRUCTIONS,
+    instructions: forApp ? APP_FRONTEND_INSTRUCTIONS : FRONTEND_INSTRUCTIONS,
     audio: { output: { voice: resolveVoice(context.voice) } },
     store: false,
     ...(input.length > 0 ? { input } : {}),
@@ -412,8 +403,11 @@ export function buildSessionConfig(context: LiveClientContext): MediaSessionConf
       type: "responses",
       responses: {
         model: process.env.LIVE_BACKEND_MODEL?.trim() || "gpt-6-luna",
-        instructions: backendInstructionsWithScreen(context.screen),
-        tools: LIVE_TOOLS,
+        instructions: backendInstructionsWithScreen(
+          context.screen,
+          forApp ? APP_BACKEND_INSTRUCTIONS : BACKEND_INSTRUCTIONS,
+        ),
+        tools: forApp ? APP_LIVE_TOOLS : LIVE_TOOLS,
         tool_choice: "auto",
         parallel_tool_calls: false,
         reasoning: { effort: "low" },

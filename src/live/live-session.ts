@@ -3,7 +3,8 @@ import type { LiveCreateResponse } from "openai/resources/live/live";
 import type { ConnectClientEvent, ConnectServerEvent } from "openai/resources/live/sideband/sideband";
 import { SidebandWS } from "openai/resources/live/sideband/ws";
 
-import { type ChoicesSnapshot, type JsonRecord, type ToolContext } from "./tools.js";
+import { APP_BACKEND_INSTRUCTIONS, appGreetingText, writtenQuestionText } from "./app-instructions.js";
+import { type JsonRecord, type ToolContext } from "./tools.js";
 import {
   capToolPayload,
   LiveSessionLimitError,
@@ -18,14 +19,17 @@ import {
 } from "./tool-session.js";
 import {
   backendInstructionsWithScreen,
+  BACKEND_INSTRUCTIONS,
   buildSessionConfig,
   greetingText,
   screenContextLine,
+  usesAppTools,
   type LiveClientContext,
 } from "./session-config.js";
 
-const TRANSCRIPT_FLUSH_MS = 1500;
 const ACK_TIMEOUT_MS = 4000;
+const APPEND_ATTEMPTS = 4;
+const APPEND_RETRY_MS = 500;
 
 /**
  * Static instructions do not make the model open the call — measured: it stays
@@ -80,19 +84,22 @@ export class LiveConciergeSession implements LiveSessionRecord {
   private readonly handledCalls = new Set<string>();
   private readonly pendingAcks = new Map<string, PendingAck>();
   private toolQueue: Promise<void> = Promise.resolve();
-  private transcriptSide: "user" | "assistant" | null = null;
-  private transcriptBuffer = "";
-  private transcriptTimer: NodeJS.Timeout | null = null;
   private lifetimeTimer: NodeJS.Timeout | null = null;
   private greetingRequestedAt: number | null = null;
   private greetingSpoken = false;
   private ackSeq = 0;
   private closed = false;
 
-  private constructor(id: string, context: ToolContext, screen: string | null) {
+  private constructor(
+    id: string,
+    context: ToolContext,
+    screen: string | null,
+    forApp: boolean,
+    private readonly openingQuestion: string | null,
+  ) {
     this.id = id;
     this.shortId = id.slice(-6);
-    this.state = new ToolSessionState(context, screen);
+    this.state = new ToolSessionState(context, screen, forApp);
     this.ws = new SidebandWS(openaiClient(), { session_id: id });
     this.ws.on("event", (event) => this.handleEvent(event));
     this.ws.on("error", (error) => {
@@ -128,6 +135,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
       result.session.id,
       context,
       clientContext.screen?.trim() || null,
+      usesAppTools(clientContext),
+      clientContext.question?.trim() || null,
     );
     registerLiveSession(session);
     session.log(
@@ -151,13 +160,18 @@ export class LiveConciergeSession implements LiveSessionRecord {
           session: {
             delegation: {
               type: "responses",
-              responses: { instructions: backendInstructionsWithScreen(screen) },
+              responses: {
+                instructions: backendInstructionsWithScreen(
+                  screen,
+                  this.state.usesAppTools ? APP_BACKEND_INSTRUCTIONS : BACKEND_INSTRUCTIONS,
+                ),
+              },
             },
           },
         },
         eventId,
       );
-      this.log(`screen via session.update: ${screen}`);
+      this.log(`screen via session.update (${screen.length} chars)`);
       return "session.update";
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -167,9 +181,14 @@ export class LiveConciergeSession implements LiveSessionRecord {
         delegation_id: null,
         content: screenContextLine(screen),
       });
-      this.log(`screen via session.thinking.append: ${screen}`);
+      this.log(`screen via session.thinking.append (${screen.length} chars)`);
       return "session.thinking.append";
     }
+  }
+
+  ask(question: string): void {
+    this.log(`written question (${question.length} chars)`);
+    void this.append("session.thinking.append", writtenQuestionText(question));
   }
 
   close(): void {
@@ -222,17 +241,36 @@ export class LiveConciergeSession implements LiveSessionRecord {
     console.log(`[live ${this.shortId}] ${message}`);
   }
 
+  /** Repeated when it comes before the audio of the call, which is when Live refuses it. */
+  private async append(
+    type: "session.commentary.append" | "session.thinking.append",
+    content: string,
+  ): Promise<void> {
+    for (let attempt = 1; attempt <= APPEND_ATTEMPTS && !this.closed; attempt += 1) {
+      const eventId = `append-${(this.ackSeq += 1)}`;
+      try {
+        await this.sendAndAwaitAck({ type, event_id: eventId, delegation_id: null, content }, eventId);
+        this.log(`${type} acked`);
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.log(`${type} failed (${message})`);
+        if (!message.includes("context_injection_incomplete")) return;
+        await new Promise((resolve) => setTimeout(resolve, APPEND_RETRY_MS));
+      }
+    }
+  }
+
   /** The model waits for the user unless something is appended to the session. */
   private requestGreeting(): void {
     if (this.closed || this.greetingRequestedAt !== null) return;
     this.greetingRequestedAt = Date.now();
-    this.ws.send({
-      type: "session.commentary.append",
-      event_id: `greeting-${(this.ackSeq += 1)}`,
-      delegation_id: null,
-      content: greetingText(),
-    });
+    if (this.openingQuestion) {
+      this.ask(this.openingQuestion);
+      return;
+    }
     this.log("greeting requested");
+    void this.append("session.commentary.append", this.state.usesAppTools ? appGreetingText() : greetingText());
   }
 
   private noteGreetingSpoken(): void {
@@ -248,15 +286,12 @@ export class LiveConciergeSession implements LiveSessionRecord {
         this.log(`sideband attached to running session ${event.session.id}`);
         this.requestGreeting();
         return;
-      case "session.input_transcript.delta":
-        this.appendTranscript("user", event.delta);
-        return;
       case "session.output_transcript.delta":
         this.noteGreetingSpoken();
-        this.appendTranscript("assistant", event.delta);
         return;
       case "session.commentary.appended":
-        this.log(`greeting append acked (${event.start_ms}–${event.end_ms}ms on session timeline)`);
+      case "session.thinking.appended":
+        this.settleAck(event.client_event_id, null);
         return;
       case "session.delegation.created":
         this.log(`delegation ${event.delegation.target} ${event.delegation.id}`);
@@ -274,7 +309,6 @@ export class LiveConciergeSession implements LiveSessionRecord {
         return;
       }
       case "session.closed":
-        this.flushTranscript();
         this.log(`closed reason=${event.reason} usage=${JSON.stringify(event.usage)}`);
         this.dispose();
         return;
@@ -297,51 +331,26 @@ export class LiveConciergeSession implements LiveSessionRecord {
 
   private async executeCall(call: PendingFunctionCall): Promise<void> {
     if (this.closed) return;
-    this.flushTranscript();
     const started = Date.now();
     let output: string;
     try {
       output = capToolPayload(await this.state.execute(call.name, call.arguments, { callId: call.callId })).json;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[live ${this.shortId}] tool ${call.name} failed`, error);
+      // The message can quote what the user asked for
+      this.log(`tool ${call.name} failed (${error instanceof Error ? error.name : "unknown"})`);
       output = JSON.stringify({ error: message });
     }
-    this.log(
-      `tool ${call.name} args=${call.arguments} out=${output.length}B ${Date.now() - started}ms`,
-    );
+    this.log(`tool ${call.name} out=${output.length}B ${Date.now() - started}ms`);
     if (this.closed) return;
     this.ws.send({ type: "response.item.create", item: { type: "function_call_output", call_id: call.callId, output } });
     // Appending a result never resumes the delegated response on its own.
     this.ws.send({ type: "response.create" });
   }
 
-  private appendTranscript(side: "user" | "assistant", delta: string): void {
-    if (this.transcriptSide && this.transcriptSide !== side) this.flushTranscript();
-    this.transcriptSide = side;
-    this.transcriptBuffer += delta;
-    if (this.transcriptTimer) clearTimeout(this.transcriptTimer);
-    this.transcriptTimer = setTimeout(() => this.flushTranscript(), TRANSCRIPT_FLUSH_MS);
-    this.transcriptTimer.unref?.();
-  }
-
-  private flushTranscript(): void {
-    if (this.transcriptTimer) {
-      clearTimeout(this.transcriptTimer);
-      this.transcriptTimer = null;
-    }
-    const text = this.transcriptBuffer.trim();
-    this.transcriptBuffer = "";
-    const side = this.transcriptSide;
-    this.transcriptSide = null;
-    if (!text || !side) return;
-    this.log(`${side}: ${text}`);
-  }
-
   private dispose(): void {
     if (this.closed) return;
     this.closed = true;
-    this.flushTranscript();
     if (this.lifetimeTimer) {
       clearTimeout(this.lifetimeTimer);
       this.lifetimeTimer = null;

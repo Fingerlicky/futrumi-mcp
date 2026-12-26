@@ -1,3 +1,4 @@
+import { APP_CLIENT_TOOL_NAMES, APP_LIVE_TOOL_NAMES, withRoughDistances } from "./app-tools.js";
 import {
   CLIENT_TOOL_NAMES,
   DATA_TOOL_NAMES,
@@ -85,6 +86,8 @@ export class ToolSessionState {
   constructor(
     readonly context: ToolContext,
     screen: string | null = null,
+    /** The app answers its tools itself, so the server only passes the results on. */
+    readonly usesAppTools = false,
   ) {
     this.lastScreen = screen;
   }
@@ -112,6 +115,7 @@ export class ToolSessionState {
   }
 
   async execute(name: string, args: ToolArgs, answer: ClientToolAnswer = {}): Promise<unknown> {
+    if (this.usesAppTools) return this.executeForApp(name, args, answer);
     if (CLIENT_TOOL_NAMES.has(name)) {
       const result = await this.clientResult(answer);
       for (const business of knownFromRouteResult(result)) {
@@ -153,6 +157,14 @@ export class ToolSessionState {
     return { error: `Unknown tool: ${name}` };
   }
 
+  private async executeForApp(name: string, args: ToolArgs, answer: ClientToolAnswer): Promise<unknown> {
+    if (!APP_LIVE_TOOL_NAMES.has(name)) return { error: `Unknown tool: ${name}` };
+    if (APP_CLIENT_TOOL_NAMES.has(name)) return this.clientResult(answer);
+    if (name === "get_screen_context") return screenContextPayload(this.lastScreen);
+    const run = await runTool(name, args, { ...this.context, menusInApp: true });
+    return withRoughDistances(run.payload);
+  }
+
   private clientResult({ callId, result }: ClientToolAnswer): Promise<unknown> {
     if (result !== undefined) return Promise.resolve(result);
     if (!callId) return Promise.resolve({ error: "Tenhle nástroj počítá aplikace a výsledek nepřišel." });
@@ -164,7 +176,7 @@ export class ToolSessionState {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.clientWaiters.delete(callId);
-        resolve({ error: "Aplikace trasu nespočítala včas. Zkus to znovu, nebo zjednoduš cíl." });
+        resolve({ error: "Aplikace neodpověděla včas. Zkus to znovu, nebo zjednoduš zadání." });
       }, CLIENT_RESULT_TIMEOUT_MS);
       timer.unref?.();
       this.clientWaiters.set(callId, (value) => {
@@ -181,6 +193,8 @@ export interface LiveSessionRecord {
   readonly state: ToolSessionState;
   /** OpenAI pushes the screen to the running model; Gemini only stores it. */
   setScreen(screen: string): Promise<unknown>;
+  /** Answers a written question aloud. */
+  ask?(question: string): void;
 }
 
 const registry = new Map<string, LiveSessionRecord>();

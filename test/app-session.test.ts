@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import test, { after, afterEach, before, beforeEach } from "node:test";
+
+import { WebSocketServer, type WebSocket } from "ws";
+
+import { APP_LIVE_TOOLS, withRoughDistances } from "../src/live/app-tools.js";
+import { liveRoutes } from "../src/live/routes.js";
+import { getLiveSession, ToolSessionState } from "../src/live/tool-session.js";
+import { LIVE_TOOLS } from "../src/live/tools.js";
+
+// A local stand-in for the Live API, so the whole call is exercised: what we send
+// when it is created, what goes over the sideband and what ends up in the logs.
+
+type Message = Record<string, unknown>;
+
+const SESSION_ID = "live_session_test";
+
+let server: Server;
+let sockets: WebSocketServer;
+let sideband: WebSocket | null = null;
+let created: Message | null = null;
+let received: Message[] = [];
+let refusedAppends = 0;
+let logs: string[] = [];
+const realLog = console.log;
+const realError = console.error;
+
+async function readJson(request: IncomingMessage): Promise<Message> {
+  let body = "";
+  for await (const chunk of request) body += String(chunk);
+  return JSON.parse(body) as Message;
+}
+
+const send = (message: Message) => sideband?.send(JSON.stringify(message));
+
+function answer(message: Message): void {
+  received.push(message);
+  const type = String(message.type);
+  if (!type.endsWith(".append") && type !== "session.update") return;
+  if (type.endsWith(".append") && refusedAppends > 0) {
+    refusedAppends -= 1;
+    send({
+      type: "error",
+      client_event_id: message.event_id,
+      error: { type: "invalid_request_error", code: "context_injection_incomplete", message: "context_injection_incomplete" },
+    });
+    return;
+  }
+  const reply = type === "session.update" ? "session.updated" : `${type}ed`;
+  send({ type: reply, client_event_id: message.event_id, start_ms: 0, end_ms: 0 });
+}
+
+async function until<T>(value: () => T | undefined | null | false, what: string): Promise<T> {
+  for (let i = 0; i < 300; i += 1) {
+    const found = value();
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`Timed out waiting for ${what}.`);
+}
+
+const post = (path: string, body: Message) =>
+  liveRoutes.request(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+async function startCall(extra: Message = {}): Promise<void> {
+  const response = await post("/live/session", { sdp: "v=0", client: "ios", app_tools: 2, ...extra });
+  assert.equal(response.status, 201, await response.clone().text());
+  await until(() => sideband, "the sideband");
+  send({ type: "session.started", session: { id: SESSION_ID } });
+}
+
+const sent = (type: string) => received.filter((message) => message.type === type);
+
+before(async () => {
+  server = createServer((request, response) => {
+    void readJson(request).then((body) => {
+      created = body;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ session: { id: SESSION_ID }, transport: { type: "webrtc", sdp: "answer" } }));
+    });
+  });
+  sockets = new WebSocketServer({ server });
+  sockets.on("connection", (socket) => {
+    sideband = socket;
+    socket.on("message", (data) => answer(JSON.parse(String(data)) as Message));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  process.env.OPENAI_API_KEY = "test-key";
+  process.env.OPENAI_BASE_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+});
+
+after(() => {
+  sockets.close();
+  server.close();
+  delete process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_BASE_URL;
+});
+
+beforeEach(() => {
+  delete process.env.LIVE_ACCESS_CODES;
+  created = null;
+  received = [];
+  sideband = null;
+  refusedAppends = 0;
+  logs = [];
+  const keep = (...parts: unknown[]) => logs.push(parts.map(String).join(" "));
+  console.log = keep;
+  console.error = keep;
+});
+
+afterEach(async () => {
+  console.log = realLog;
+  console.error = realError;
+  sideband?.close();
+  await until(() => !getLiveSession(SESSION_ID), "the session to end");
+});
+
+const session = () => (created as { session: Message }).session;
+const backend = () => (session().delegation as { responses: Message }).responses;
+const toolNames = () => (backend().tools as { name: string }[]).map((tool) => tool.name);
+
+test("the app gets its own tools and instructions, an older one keeps what it had", async () => {
+  await startCall();
+  assert.deepEqual(toolNames(), APP_LIVE_TOOLS.map((tool) => tool.name));
+  assert.match(String(backend().instructions), /show_results/);
+  assert.doesNotMatch(String(backend().instructions), /zatím jen Brno/);
+  sideband?.close();
+  await until(() => !getLiveSession(SESSION_ID), "the first session to end");
+
+  sideband = null;
+  await startCall({ app_tools: undefined });
+  assert.deepEqual(toolNames(), LIVE_TOOLS.map((tool) => tool.name));
+  assert.match(String(backend().instructions), /present_choices/);
+});
+
+test("only a rough location leaves the server", async () => {
+  await startCall({ location: { latitude: 49.195123, longitude: 16.606789, accuracy: 5 } });
+  const input = JSON.stringify(session().input);
+  assert.match(input, /49\.20, 16\.61/);
+  assert.doesNotMatch(input, /49\.195|16\.606/);
+  assert.deepEqual(getLiveSession(SESSION_ID)?.state.context, { latitude: 49.2, longitude: 16.61 });
+});
+
+test("the call opens with a greeting, or with the answer to a written question", async () => {
+  await startCall();
+  await until(() => sent("session.commentary.append").length === 1, "the greeting");
+  assert.equal(sent("session.thinking.append").length, 0);
+  sideband?.close();
+  await until(() => !getLiveSession(SESSION_ID), "the first session to end");
+
+  sideband = null;
+  received = [];
+  await startCall({ question: "kam na rande" });
+  await until(() => sent("session.thinking.append").length === 1, "the question");
+  assert.match(String(sent("session.thinking.append")[0]?.content), /"kam na rande"/);
+  assert.equal(sent("session.commentary.append").length, 0);
+});
+
+test("a question that came before the audio is asked again", async () => {
+  refusedAppends = 1;
+  await startCall({ question: "Phở do 250 korun" });
+  await until(() => sent("session.thinking.append").length === 2, "the second attempt");
+});
+
+test("a question tapped during the call reaches the model", async () => {
+  await startCall();
+  const response = await post(`/live/session/${SESSION_ID}/question`, { text: "Co se děje na svátky?" });
+  assert.equal(response.status, 204);
+  const append = await until(() => sent("session.thinking.append")[0], "the question");
+  assert.match(String(append.content), /Co se děje na svátky\?/);
+
+  const empty = await post(`/live/session/${SESSION_ID}/question`, { text: "  " });
+  assert.equal(empty.status, 400);
+});
+
+test("the app answers its tool and the model gets exactly that", async () => {
+  await startCall();
+  const result = { shown: [{ business_id: "domovina", distance: "400 m", price: "240 Kč" }] };
+  send({
+    type: "response.event",
+    delegation_id: "d1",
+    event: {
+      type: "response.output_item.done",
+      item: { type: "function_call", call_id: "c1", name: "show_results", arguments: '{"items":[{"business_id":"domovina"}]}' },
+    },
+  });
+  const posted = await post(`/live/session/${SESSION_ID}/client-result`, { call_id: "c1", result });
+  assert.equal(posted.status, 204);
+
+  const output = await until(() => sent("response.item.create")[0], "the tool output");
+  assert.deepEqual(JSON.parse((output.item as { output: string }).output), result);
+  await until(() => sent("response.create").length === 1, "the model to go on");
+});
+
+test("a new screen keeps the instructions of the app", async () => {
+  await startCall();
+  const response = await post(`/live/session/${SESSION_ID}/context`, { screen: "Detail podniku Domovina (business_id domovina)." });
+  assert.equal(response.status, 204);
+  const update = JSON.stringify(sent("session.update")[0]);
+  assert.match(update, /show_results/);
+  assert.match(update, /Detail podniku Domovina/);
+});
+
+test("what was said, written, searched or on the screen never gets to the logs", async () => {
+  await startCall({
+    question: "tajná otázka",
+    screen: "Detail podniku Tajný (business_id tajny).",
+    location: { latitude: 49.195123, longitude: 16.606789 },
+  });
+  send({ type: "session.input_transcript.delta", delta: "tajná slova uživatele" });
+  send({ type: "session.output_transcript.delta", delta: "tajná odpověď" });
+  send({
+    type: "response.event",
+    delegation_id: "d1",
+    event: {
+      type: "response.output_item.done",
+      item: { type: "function_call", call_id: "c1", name: "search_menus", arguments: '{"query":"tajné phở"}' },
+    },
+  });
+  await post(`/live/session/${SESSION_ID}/client-result`, { call_id: "c1", result: { items: ["tajný výsledek"] } });
+  await post(`/live/session/${SESSION_ID}/context`, { screen: "Detail podniku Tajný (business_id tajny)." });
+  send({ type: "session.closed", reason: "client", usage: {} });
+  await until(() => !getLiveSession(SESSION_ID), "the session to end");
+
+  const all = logs.join("\n");
+  assert.match(all, /tool search_menus/);
+  assert.match(all, /closed reason=client/);
+  assert.doesNotMatch(all, /tajn/i);
+  assert.doesNotMatch(all, /49\.|16\.6/);
+});
+
+test("a tool the app does not have is refused", async () => {
+  const state = new ToolSessionState({}, null, true);
+  assert.match(JSON.stringify(await state.execute("present_choices", {})), /Unknown tool/);
+  assert.match(JSON.stringify(await state.execute("search_menu_items", {})), /Unknown tool/);
+});
+
+test("a distance from a rough location does not sound exact", () => {
+  assert.deepEqual(withRoughDistances({ list: [{ distanceMeters: 1480 }, { distanceMeters: 90 }, { distanceMeters: null }] }), {
+    list: [{ rough_distance_km: 1 }, { rough_distance_km: 1 }, { rough_distance_km: null }],
+  });
+});
+
+test("every tool of the app has a name of its own", () => {
+  const names = APP_LIVE_TOOLS.map((tool) => tool.name);
+  assert.equal(new Set(names).size, names.length);
+});

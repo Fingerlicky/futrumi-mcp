@@ -11,7 +11,7 @@ import {
   geminiModel,
 } from "./gemini-session.js";
 import { LiveConciergeSession } from "./live-session.js";
-import { BUILT_IN_VOICES, DEFAULT_GEMINI_VOICE, GEMINI_VOICES } from "./session-config.js";
+import { BUILT_IN_VOICES, DEFAULT_GEMINI_VOICE, GEMINI_VOICES, roughLocation } from "./session-config.js";
 import {
   capToolPayload,
   getLiveSession,
@@ -21,6 +21,7 @@ import {
 import { LIVE_TOOL_NAMES } from "./tools.js";
 
 const SCREEN_MAX_CHARS = 600;
+const QUESTION_MAX_CHARS = 300;
 
 const sessionRequestSchema = z
   .object({
@@ -31,12 +32,14 @@ const sessionRequestSchema = z
       .object({
         latitude: z.number().min(-90).max(90),
         longitude: z.number().min(-180).max(180),
-        accuracy: z.number().nonnegative().optional(),
       })
+      .transform(roughLocation)
       .optional(),
     locale: z.string().max(35).optional(),
     client: z.enum(["ios", "web"]).optional(),
     screen: z.string().max(SCREEN_MAX_CHARS).optional(),
+    app_tools: z.number().int().nonnegative().optional(),
+    question: z.string().trim().max(QUESTION_MAX_CHARS).optional(),
   })
   // Gemini has no WebRTC path: the client opens the websocket itself with the
   // ephemeral token, so there is no offer to exchange.
@@ -47,6 +50,10 @@ const sessionRequestSchema = z
 
 const contextRequestSchema = z.object({
   screen: z.string().min(1).max(SCREEN_MAX_CHARS),
+});
+
+const questionRequestSchema = z.object({
+  text: z.string().trim().min(1).max(QUESTION_MAX_CHARS),
 });
 
 const toolRequestSchema = z.object({
@@ -134,6 +141,8 @@ liveRoutes.post("/live/session", async (c) => {
     locale: parsed.data.locale,
     client: parsed.data.client,
     screen: parsed.data.screen,
+    appTools: parsed.data.app_tools,
+    question: parsed.data.question,
   };
 
   if (parsed.data.provider === "gemini") {
@@ -215,6 +224,22 @@ liveRoutes.post("/live/session/:id/context", async (c) => {
   return c.body(null, 204);
 });
 
+/** A question the user wrote or tapped instead of saying it. */
+liveRoutes.post("/live/session/:id/question", async (c) => {
+  const session = getLiveSession(c.req.param("id"));
+  if (!session) return c.json({ error: "Unknown session." }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = questionRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "Invalid request body.", detail: z.prettifyError(parsed.error) }, 400);
+  }
+  if (!session.ask) return c.json({ error: "This provider takes only spoken questions." }, 400);
+
+  session.ask(parsed.data.text);
+  return c.body(null, 204);
+});
+
 /**
  * Tool relay. Gemini talks to the client, not to us, so the client forwards each
  * toolCall here; the server keeps owning the data, the instructions and the ids
@@ -246,7 +271,7 @@ liveRoutes.post("/live/session/:id/tool", async (c) => {
     return c.json({ result: capped.value }, 200);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    console.error(`[live ${session.provider}] tool ${name} failed`, error);
+    console.error(`[live ${session.provider}] tool ${name} failed (${error instanceof Error ? error.name : "unknown"})`);
     // The model still needs an answer it can speak around, so the failure is the
     // tool result rather than an HTTP error the client would have to invent one for.
     return c.json({ result: { error: detail } }, 200);

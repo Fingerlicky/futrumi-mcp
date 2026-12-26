@@ -30,6 +30,8 @@ export interface ToolContext {
   latitude?: number;
   longitude?: number;
   radiusMeters?: number;
+  /** The app reads menus itself, from newer data than the server has. */
+  menusInApp?: boolean;
 }
 
 export interface KnownBusiness {
@@ -828,7 +830,7 @@ export async function runTool(name: string, rawArgs: ToolArgs, context: ToolCont
         latitude: numberArg(parsedArgs, "latitude"),
         longitude: numberArg(parsedArgs, "longitude"),
       });
-      const data = await loadMenuData();
+      const data = context.menusInApp ? null : await loadMenuData();
       const menu = data ? menuSummary(data, business.id) : null;
       return {
         payload: { business: compactBusinessDetail(business), ...(menu ? { menu } : {}) },
