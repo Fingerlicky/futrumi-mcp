@@ -25,6 +25,8 @@ let sideband: WebSocket | null = null;
 let created: Message | null = null;
 let received: Message[] = [];
 let refusedAppends = 0;
+let refusal: Message | null = null;
+let refusalStatus = 429;
 let logs: string[] = [];
 const realLog = console.log;
 const realError = console.error;
@@ -93,6 +95,11 @@ before(async () => {
   server = createServer((request, response) => {
     void readJson(request).then((body) => {
       created = body;
+      if (refusal) {
+        response.writeHead(refusalStatus, { "content-type": "application/json", "x-should-retry": "false" });
+        response.end(JSON.stringify({ error: refusal }));
+        return;
+      }
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ session: { id: SESSION_ID }, transport: { type: "webrtc", sdp: "answer" } }));
     });
@@ -121,6 +128,8 @@ beforeEach(() => {
   received = [];
   sideband = null;
   refusedAppends = 0;
+  refusal = null;
+  refusalStatus = 429;
   logs = [];
   const keep = (...parts: unknown[]) => logs.push(parts.map(String).join(" "));
   console.log = keep;
@@ -174,6 +183,31 @@ test("the backend knows what day it is and whether it knows the location", async
   assert.match(String(backend().instructions), /Aktuální čas: .*20\d\d.*Polohu uživatele neznáme/);
   await post(`/live/session/${SESSION_ID}/context`, { screen: "Hlavní obrazovka." });
   assert.match(JSON.stringify(sent("session.update")[0]), /Aktuální čas/);
+});
+
+test("a missing credit doesn't look like a busy line", async () => {
+  const start = () => post("/live/session", { sdp: "v=0", client: "ios", app_tools: 2 });
+  for (const error of [
+    { type: "insufficient_quota", code: "credit_balance_exhausted", message: "no credits remaining" },
+    { type: "insufficient_quota", code: null, message: "no credits remaining" },
+    { type: "rate_limit_error", code: "project_spend_limit_exceeded", message: "cap" },
+  ]) {
+    refusal = error;
+    const response = await start();
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "provider_billing" });
+  }
+  assert.ok(logs.some((line) => line.includes("credit_balance_exhausted")));
+
+  refusal = { type: "rate_limit_error", code: "rate_limit_exceeded", message: "slow down" };
+  assert.equal((await start()).status, 429);
+});
+
+test("a refused server key doesn't look like a wrong access code", async () => {
+  refusal = { type: "invalid_request_error", code: "invalid_api_key", message: "Incorrect API key provided" };
+  refusalStatus = 401;
+  const response = await post("/live/session", { sdp: "v=0", client: "ios", app_tools: 2 });
+  assert.equal(response.status, 502);
 });
 
 test("only a rough location leaves the server", async () => {
