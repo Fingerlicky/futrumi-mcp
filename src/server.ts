@@ -17,7 +17,7 @@ import { registerListExperts } from "./tools/list-experts.js";
 
 const SERVER_INFO = {
   name: "futrumi",
-  version: "0.2.0",
+  version: "0.2.1",
   title: "Futrumi — Czech restaurant recommendations",
 };
 
