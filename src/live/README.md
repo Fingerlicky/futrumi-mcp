@@ -47,10 +47,12 @@ Headers: `content-type: application/json`, `x-live-access-code`.
   "provider": "openai",
   "sdp": "v=0\r\no=- ...",
   "voice": "marin",
-  "location": { "latitude": 49.1951, "longitude": 16.6068, "accuracy": 35 },
+  "location": { "latitude": 49.2, "longitude": 16.61 },
   "locale": "cs-CZ",
   "client": "ios",
-  "screen": "Detail podniku Eggo Bistro (business_id abc123), sekce doporučení."
+  "screen": "Detail podniku Eggo Bistro (business_id abc123), sekce doporučení.",
+  "app_tools": 2,
+  "question": "Phở do 250 korun"
 }
 ```
 
@@ -58,6 +60,11 @@ Headers: `content-type: application/json`, `x-live-access-code`.
 offer klienta, musí obsahovat audio track a data kanál `oai-events`); pro
 `gemini` se `sdp` neposílá. `screen` je volitelný a projeví se jako developer
 message pro hlasový model i jako součást instrukcí backendu.
+
+`app_tools: 2` posílá appka, která si nástroje nad svými daty vykonává sama (viz
+„Nástroje appky“). Bez něj dostane klient původní sadu. `question` je dotaz, který
+uživatel napsal nebo na který klepl: hovor místo pozdravem začne odpovědí. Poloha
+se na serveru zaokrouhlí na dvě desetinná místa, přesnější tedy neposílej.
 
 Odpovědi:
 
@@ -131,8 +138,10 @@ model parafrázuje. `session.instructions.append` funguje taky, ale k první
 slyšitelné odpovědi je o ~2 s pomalejší.
 
 Pozdrav je vázaný na tok médií: dokud WebRTC spojení klienta nestojí, model
-nemluví a append skončí chybou `context_injection_incomplete`. V logu serveru
-jsou k tomu řádky `greeting requested`, `greeting append acked` a
+nemluví a append skončí chybou `context_injection_incomplete`, server ho proto
+opakuje až 15 s. Napsaný dotaz jde přes `session.instructions.append` a pozdrav,
+který ještě nezazněl, zruší. V logu jsou k tomu řádky `greeting requested`,
+`session.commentary.append acked` a
 `greeting spoken (+Xms)`.
 
 ## `POST /live/session/{id}/context`
@@ -151,6 +160,17 @@ každé podstatné změně.
 
 Backend si obsah může vyžádat i sám nástrojem `get_screen_context`. Funguje pro
 oba providery; u Gemini se jen uloží, model si ho vytáhne toolem.
+
+## `POST /live/session/{id}/question`
+
+Dotaz, který uživatel během hovoru napsal nebo na který klepl. Model na něj odpoví
+nahlas. Jen pro `openai`.
+
+```json
+{ "text": "Co se děje na svátky?" }
+```
+
+- 204 přijato, 400 prázdný nebo delší než 300 znaků, 404 neznámá session
 
 ## `POST /live/session/{id}/tool`
 
@@ -332,3 +352,33 @@ první stránce.
   `session.close`; u Gemini je to `expireTime` tokenu, takže spojení ukončí
   Google. Záznam session na serveru žije ještě 120 s navíc, aby doběhl poslední
   tool call a stažení karet.
+
+## Nástroje appky (`app_tools: 2`)
+
+Seznam je v `app-tools.ts`, instrukce v `app-instructions.ts`. Data tooly a
+`get_screen_context` vykoná server jako dřív, jen bez `search_menu_items` a
+`get_daily_menu`: lístky, akce, zavření a uložená místa čte appka ze stejných dat,
+ze kterých kreslí obrazovky.
+
+Ostatní nástroje vykoná appka. `function_call` vidí na data kanálu a výsledek pošle
+na `POST /live/session/{id}/client-result` jako `{ "call_id": "…", "result": { … } }`.
+Na výsledek se čeká 30 s. Výsledek nad 12 000 znaků se modelu nepošle.
+
+| Nástroj | Co appka vrátí |
+|---|---|
+| `show_results` | co je v seznamu a na mapě: vzdálenost, otevřeno, cena |
+| `search_menus`, `get_menu` | položky lístků s cenou, zdrojem a datem |
+| `find_events`, `check_opening` | akce, běžná doba a oznámená zavření |
+| `get_saved_places`, `save_place` | uložená místa, nebo `needs_login` |
+| `open_screen`, `set_map` | co se otevřelo nebo nastavilo |
+| `plan_route` | zastávky po cestě |
+| `start_navigation`, `prepare_call`, `prepare_calendar_event` | jestli je to připravené k potvrzení |
+| `end_call` | nic neposílej, server na výsledek nečeká; appka po rozloučení zavěsí |
+
+Co Futrumi umí a kde to v appce je, stojí v `APP_GUIDE`. Po nové funkci v appce ho
+doplň, novou verzi appky to nepotřebuje.
+
+## Soukromí
+
+Server nikam nezapisuje, co kdo řekl, napsal, hledal nebo má na obrazovce, ani
+polohu. V logu jsou jen názvy nástrojů, velikosti, časy a kódy chyb.

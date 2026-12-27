@@ -123,7 +123,7 @@ test("the system instruction is locked into the token and carries the user conte
   assert.match(instruction, /present_choices/, "the card rule must survive the merge");
   assert.match(instruction, /top_businesses/, "the leaderboard tool must be explained");
   assert.match(instruction, /slovensky/i, "the language rule must survive the merge");
-  assert.match(instruction, /49\.19510, 16\.60680/, "the user location must be baked in");
+  assert.match(instruction, /49\.20, 16\.61/, "the user location must be baked in");
   assert.match(instruction, /Eggo Bistro/, "the current screen must be baked in");
 });
 

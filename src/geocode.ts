@@ -204,6 +204,12 @@ async function fetchFromNominatim(query: string): Promise<GeocodeResult | null> 
   };
 }
 
+export class PlaceNotFoundError extends Error {
+  constructor(readonly query: string) {
+    super(`Geocoding failed for "${query}". Pass explicit latitude/longitude instead.`);
+  }
+}
+
 // Resolve either explicit coords or a place-name query into a Location.
 // Throws if neither is usable.
 export async function resolveLocation(input: {
@@ -220,9 +226,7 @@ export async function resolveLocation(input: {
   if (input.locationQuery && input.locationQuery.trim()) {
     const geocoded = await geocode(input.locationQuery);
     if (!geocoded) {
-      throw new Error(
-        `Geocoding failed for "${input.locationQuery}". Pass explicit latitude/longitude instead.`,
-      );
+      throw new PlaceNotFoundError(input.locationQuery);
     }
     return { ...geocoded, resolvedFrom: input.locationQuery };
   }

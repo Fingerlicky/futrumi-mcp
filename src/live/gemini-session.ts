@@ -175,7 +175,7 @@ export class GeminiLiveSession implements LiveSessionRecord {
   /** Gemini owns the conversation, so a screen update only updates what the tool reads. */
   async setScreen(screen: string): Promise<void> {
     this.state.setScreen(screen);
-    this.log(`screen: ${screen}`);
+    this.log(`screen (${screen.length} chars)`);
   }
 
   dispose(): void {

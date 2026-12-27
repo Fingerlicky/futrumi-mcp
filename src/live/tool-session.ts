@@ -1,3 +1,5 @@
+import { APP_CLIENT_TOOL_NAMES, APP_LIVE_TOOL_NAMES, withRoughDistances } from "./app-tools.js";
+import { PlaceNotFoundError } from "../geocode.js";
 import {
   CLIENT_TOOL_NAMES,
   DATA_TOOL_NAMES,
@@ -25,6 +27,7 @@ const DEFAULT_MAX_SESSION_SECONDS = 600;
 
 // Apple Maps routing plus a handful of detour legs; past this the model gets an error to speak around.
 const CLIENT_RESULT_TIMEOUT_MS = 30_000;
+const MAX_EARLY_CLIENT_RESULTS = 8;
 
 /** How the app answered a client tool: posted by call id (OpenAI) or inline with the relay (Gemini). */
 export interface ClientToolAnswer {
@@ -52,7 +55,7 @@ export function maxSessionSeconds(): number {
 }
 
 const TOO_LARGE_PAYLOAD = {
-  error: "Result too large to send. Ask for fewer items (limit 3).",
+  error: "Result too large to send. Ask for fewer or more specific items.",
 };
 
 /**
@@ -85,6 +88,8 @@ export class ToolSessionState {
   constructor(
     readonly context: ToolContext,
     screen: string | null = null,
+    /** The app answers its tools itself, so the server only passes the results on. */
+    readonly usesAppTools = false,
   ) {
     this.lastScreen = screen;
   }
@@ -109,9 +114,14 @@ export class ToolSessionState {
       return;
     }
     this.earlyClientResults.set(callId, result);
+    for (const oldest of this.earlyClientResults.keys()) {
+      if (this.earlyClientResults.size <= MAX_EARLY_CLIENT_RESULTS) break;
+      this.earlyClientResults.delete(oldest);
+    }
   }
 
   async execute(name: string, args: ToolArgs, answer: ClientToolAnswer = {}): Promise<unknown> {
+    if (this.usesAppTools) return this.executeForApp(name, args, answer);
     if (CLIENT_TOOL_NAMES.has(name)) {
       const result = await this.clientResult(answer);
       for (const business of knownFromRouteResult(result)) {
@@ -153,6 +163,21 @@ export class ToolSessionState {
     return { error: `Unknown tool: ${name}` };
   }
 
+  private async executeForApp(name: string, args: ToolArgs, answer: ClientToolAnswer): Promise<unknown> {
+    if (!APP_LIVE_TOOL_NAMES.has(name)) return { error: `Unknown tool: ${name}` };
+    // The app only waits for the goodbye to end, it has nothing to tell
+    if (name === "end_call") return { ok: true, handled_by: "app" };
+    if (APP_CLIENT_TOOL_NAMES.has(name)) return this.clientResult(answer);
+    if (name === "get_screen_context") return screenContextPayload(this.lastScreen);
+    try {
+      const run = await runTool(name, args, { ...this.context, menusInApp: true });
+      return withRoughDistances(run.payload);
+    } catch (error) {
+      if (!(error instanceof PlaceNotFoundError)) throw error;
+      return { error: `Místo „${error.query}“ neznáme. Zkus ho jednou jednodušeji, jen čtvrť a město, a pak se zeptej. Souřadnice nehádej.` };
+    }
+  }
+
   private clientResult({ callId, result }: ClientToolAnswer): Promise<unknown> {
     if (result !== undefined) return Promise.resolve(result);
     if (!callId) return Promise.resolve({ error: "Tenhle nástroj počítá aplikace a výsledek nepřišel." });
@@ -164,7 +189,7 @@ export class ToolSessionState {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.clientWaiters.delete(callId);
-        resolve({ error: "Aplikace trasu nespočítala včas. Zkus to znovu, nebo zjednoduš cíl." });
+        resolve({ error: "Aplikace neodpověděla včas. Zkus to znovu, nebo zjednoduš zadání." });
       }, CLIENT_RESULT_TIMEOUT_MS);
       timer.unref?.();
       this.clientWaiters.set(callId, (value) => {
@@ -181,6 +206,8 @@ export interface LiveSessionRecord {
   readonly state: ToolSessionState;
   /** OpenAI pushes the screen to the running model; Gemini only stores it. */
   setScreen(screen: string): Promise<unknown>;
+  /** Answers a written question aloud. */
+  ask?(question: string): void;
 }
 
 const registry = new Map<string, LiveSessionRecord>();
