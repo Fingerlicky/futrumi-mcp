@@ -73,8 +73,9 @@ Odpovědi:
 | 201 | `{ "session": { "id": "…" }, "transport": { "type": "webrtc", "sdp": "…" } }` |
 | 400 | `{ "error": "Invalid request body.", "detail": "…" }` nebo detail chyby z OpenAI |
 | 401 | `{ "error": "invalid_access_code" }` |
-| 429 | `{ "error": "Too many concurrent sessions.", "detail": "…" }` |
+| 429 | `{ "error": "Too many concurrent sessions.", "detail": "…" }`, nebo dočasný limit z OpenAI |
 | 503 | `{ "error": "OPENAI_API_KEY is not set on the server." }` |
+| 503 | `{ "error": "provider_billing" }`, když u OpenAI došel kredit nebo je vyčerpaný limit útraty |
 
 Klient pak nastaví `transport.sdp` jako remote description. `session.start`
 neposílá — session už běží.

@@ -103,6 +103,21 @@ function upstreamStatus(status: number | undefined): ContentfulStatusCode {
   return 502;
 }
 
+/** OpenAI answers these with 429 as well, but waiting doesn't help: somebody has to pay or raise a limit. */
+const BILLING_CODES = new Set([
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "billing_not_active",
+  "organization_spend_limit_exceeded",
+  "project_spend_limit_exceeded",
+  "api_key_spend_limit_exceeded",
+  "organization_usage_limit_exceeded",
+]);
+
+function isBillingError(error: InstanceType<typeof OpenAI.APIError>): boolean {
+  return BILLING_CODES.has(error.code ?? "") || BILLING_CODES.has(error.type ?? "");
+}
+
 export const liveRoutes = new Hono();
 
 liveRoutes.use("/live/*", async (c, next) => {
@@ -207,6 +222,9 @@ liveRoutes.post("/live/session", async (c) => {
     }
     if (error instanceof OpenAI.APIError) {
       console.error(`[live] session create failed ${error.status ?? "?"} ${error.code ?? error.type ?? ""}`);
+      if (isBillingError(error)) {
+        return c.json({ error: "provider_billing" }, 503);
+      }
       return c.json(
         { error: "Live session creation failed.", detail: error.message },
         upstreamStatus(error.status),
