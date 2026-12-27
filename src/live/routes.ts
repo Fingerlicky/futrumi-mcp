@@ -97,6 +97,8 @@ const requireAccessCode: MiddlewareHandler = async (c, next) => {
 };
 
 function upstreamStatus(status: number | undefined): ContentfulStatusCode {
+  // To the client 401 means its own access code, not our key
+  if (status === 401) return 502;
   if (typeof status === "number" && status >= 400 && status <= 599) {
     return status as ContentfulStatusCode;
   }

@@ -26,6 +26,7 @@ let created: Message | null = null;
 let received: Message[] = [];
 let refusedAppends = 0;
 let refusal: Message | null = null;
+let refusalStatus = 429;
 let logs: string[] = [];
 const realLog = console.log;
 const realError = console.error;
@@ -95,7 +96,7 @@ before(async () => {
     void readJson(request).then((body) => {
       created = body;
       if (refusal) {
-        response.writeHead(429, { "content-type": "application/json", "x-should-retry": "false" });
+        response.writeHead(refusalStatus, { "content-type": "application/json", "x-should-retry": "false" });
         response.end(JSON.stringify({ error: refusal }));
         return;
       }
@@ -128,6 +129,7 @@ beforeEach(() => {
   sideband = null;
   refusedAppends = 0;
   refusal = null;
+  refusalStatus = 429;
   logs = [];
   const keep = (...parts: unknown[]) => logs.push(parts.map(String).join(" "));
   console.log = keep;
@@ -188,6 +190,7 @@ test("a missing credit doesn't look like a busy line", async () => {
   for (const error of [
     { type: "insufficient_quota", code: "credit_balance_exhausted", message: "no credits remaining" },
     { type: "insufficient_quota", code: null, message: "no credits remaining" },
+    { type: "rate_limit_error", code: "project_spend_limit_exceeded", message: "cap" },
   ]) {
     refusal = error;
     const response = await start();
@@ -198,6 +201,13 @@ test("a missing credit doesn't look like a busy line", async () => {
 
   refusal = { type: "rate_limit_error", code: "rate_limit_exceeded", message: "slow down" };
   assert.equal((await start()).status, 429);
+});
+
+test("a refused server key doesn't look like a wrong access code", async () => {
+  refusal = { type: "invalid_request_error", code: "invalid_api_key", message: "Incorrect API key provided" };
+  refusalStatus = 401;
+  const response = await post("/live/session", { sdp: "v=0", client: "ios", app_tools: 2 });
+  assert.equal(response.status, 502);
 });
 
 test("only a rough location leaves the server", async () => {
