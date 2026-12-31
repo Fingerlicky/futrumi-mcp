@@ -63,25 +63,32 @@ const words = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]
 function sentencesWith(quote: string, turns: OutcomeRequest["turns"]): string | null {
   const sentences = turns
     .filter((turn) => turn.who === "restaurant")
-    .flatMap((turn) => turn.text.split(/(?<=[.!?])\s+/));
+    .flatMap((turn) => turn.text.split(/(?<=[!?]|\D\.)\s+/));
   const said = sentences.flatMap((sentence, index) => words(sentence).map((word) => ({ word, index })));
   const wanted = words(quote);
   if (wanted.length === 0) return null;
-  const start = said.findIndex((_, i) => wanted.every((word, k) => said[i + k]?.word === word));
+  // What they said last is what counts
+  const start = said.map((_, i) => wanted.every((word, k) => said[i + k]?.word === word)).lastIndexOf(true);
   const first = said[start];
   const last = said[start + wanted.length - 1];
   return first && last ? sentences.slice(first.index, last.index + 1).join(" ") : null;
 }
 
-export function withCheckedQuotes(raw: RawOutcome, turns: OutcomeRequest["turns"]): CallOutcome {
+export function withCheckedQuotes(raw: RawOutcome, { call, turns }: OutcomeRequest): CallOutcome {
   const facts = raw.facts.map((fact) => ({ ...fact, quote: sentencesWith(fact.quote, turns) }));
-  if (raw.status !== "arranged" || (facts.length > 0 && facts.every((fact) => fact.quote))) return { ...raw, facts };
+  // The guest's name comes from the guest, a restaurant rarely repeats it
+  const name = words(call.guest_name ?? "");
+  const isName = (value: string) => name.length > 0 && name.every((word) => words(value).includes(word));
+  const isUnsaid = facts.some((fact) => !fact.quote && !isName(fact.value));
+  if (raw.status === "not_arranged" || !(isUnsaid || (raw.status === "arranged" && facts.length === 0))) {
+    return { ...raw, facts };
+  }
   return {
     ...raw,
     facts,
     status: "partly",
     headline: "Radši si to ještě ověř",
-    next: "Co podnik sám neřekl, za domluvené neber.",
+    next: raw.next || "Co podnik sám neřekl, za domluvené neber.",
   };
 }
 
@@ -103,5 +110,5 @@ export async function summarizeCall(client: OpenAI, { call, turns }: OutcomeRequ
     { timeout: OUTCOME_TIMEOUT_MS, maxRetries: 1 },
   );
   if (!response.output_parsed) throw new Error("The model returned no outcome.");
-  return withCheckedQuotes(response.output_parsed, turns);
+  return withCheckedQuotes(response.output_parsed, { call, turns });
 }

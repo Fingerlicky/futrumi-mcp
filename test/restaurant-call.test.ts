@@ -236,7 +236,7 @@ test("only what the restaurant really said is quoted", () => {
       unresolved: [],
       next: null,
     },
-    [...TURNS],
+    { call: CALL, turns: [...TURNS] },
   );
   assert.deepEqual(facts.map((fact) => fact.quote), ["V sedm ne, až od osmi.", null, null, "Jo, pro dva."]);
 });
@@ -244,15 +244,38 @@ test("only what the restaurant really said is quoted", () => {
 test("a cut quote is shown with the rest of its sentence, so it can't say the opposite", () => {
   const fact = { label: "Čas", value: "19:00", quote: "V sedm" };
   const raw = { status: "partly" as const, headline: "", facts: [fact], unresolved: [], next: null };
-  assert.equal(withCheckedQuotes(raw, [...TURNS]).facts[0]?.quote, "V sedm ne, až");
+  assert.equal(withCheckedQuotes(raw, { call: CALL, turns: [...TURNS] }).facts[0]?.quote, "V sedm ne, až");
+});
+
+test("the last thing the restaurant said is the one quoted, with dates in one piece", () => {
+  const turns = [
+    { who: "restaurant" as const, text: "Jo, v sedm máme volno." },
+    { who: "restaurant" as const, text: "Pardon, v sedm už je plno. V sobotu 5. ledna bohužel nemáme nic." },
+  ];
+  const quoted = (quote: string) =>
+    withCheckedQuotes(
+      { status: "not_arranged", headline: "", facts: [{ label: "Čas", value: "", quote }], unresolved: [], next: null },
+      { call: CALL, turns },
+    ).facts[0]?.quote;
+  assert.equal(quoted("v sedm"), "Pardon, v sedm už je plno.");
+  assert.equal(quoted("v sobotu 5"), "V sobotu 5. ledna bohužel nemáme nic.");
+});
+
+test("the guest's own name does not need the restaurant's words", () => {
+  const facts = [
+    { label: "Čas", value: "20:00", quote: "od osmi" },
+    { label: "Jméno", value: "Novák", quote: "" },
+  ];
+  const raw = { status: "arranged" as const, headline: "Stůl máš v osm", facts, unresolved: [], next: null };
+  assert.equal(withCheckedQuotes(raw, { call: CALL, turns: [...TURNS] }).status, "arranged");
 });
 
 test("nothing is arranged on words the restaurant never said", () => {
   const fact = (quote: string) => ({ label: "Čas", value: "20:00", quote });
   const raw = { status: "arranged" as const, headline: "Stůl máš v osm", unresolved: [], next: null };
-  assert.equal(withCheckedQuotes({ ...raw, facts: [fact("od osmi")] }, [...TURNS]).headline, "Stůl máš v osm");
+  assert.equal(withCheckedQuotes({ ...raw, facts: [fact("od osmi")] }, { call: CALL, turns: [...TURNS] }).headline, "Stůl máš v osm");
   for (const facts of [[], [fact("od osmi"), fact("platí to")]]) {
-    const outcome = withCheckedQuotes({ ...raw, facts }, [...TURNS]);
+    const outcome = withCheckedQuotes({ ...raw, facts }, { call: CALL, turns: [...TURNS] });
     assert.equal(outcome.status, "partly");
     assert.equal(outcome.headline, "Radši si to ještě ověř");
   }
