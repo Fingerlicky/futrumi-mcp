@@ -407,7 +407,46 @@ Na výsledek se čeká 30 s. Výsledek nad 12 000 znaků se modelu nepošle.
 Co Futrumi umí a kde to v appce je, stojí v `APP_GUIDE`. Po nové funkci v appce ho
 doplň, novou verzi appky to nepotřebuje.
 
+## Napsaný dotaz (`/live/text`)
+
+Stejný model, data i nástroje jako u hovoru, jen bez hlasu, WebRTC a data kanálu.
+Každý požadavek vrátí, co má appka udělat dál, a appka na něj odpoví dalším.
+
+| Endpoint | Tělo |
+|---|---|
+| `POST /live/text` | `{ "question": "…", "location": …, "locale": "cs-CZ", "client": "ios", "screen": "…" }` |
+| `POST /live/text/{id}/results` | `{ "results": [{ "call_id": "…", "result": { … } }] }`, vždy ke všem otevřeným `calls` najednou |
+| `POST /live/text/{id}/question` | `{ "text": "levněji", "screen": "…" }`, další zpráva ve stejném rozhovoru, i uprostřed hledání |
+
+Všechny tři vrací stejný tvar:
+
+```json
+{
+  "session": { "id": "…" },
+  "calls": [{ "call_id": "…", "name": "show_results", "arguments": "{…}" }],
+  "note": null
+}
+```
+
+Dokud jsou v `calls` nástroje, appka je vykoná a pošle výsledky. Prázdné `calls`
+znamenají hotovo a `note` je buď `null`, nebo jedna či dvě věty pod větou nahoře:
+co model povolil, co Futrumi neví, nebo odpověď na otázku.
+
+Nástroje jsou stejné jako u hovoru, jen bez `end_call` a navíc s `show_sentence`.
+Ten přijde jako první po každé zprávě: `{ "parts": [{ "text": "v Brně", "comma":
+false, "assumed": false }] }` je celé zadání, jak ho model chápe, a `assumed`
+označuje, co si domyslel. Prázdné `parts` znamenají, že nejde o hledání podniku.
+
+| Status | Kdy |
+|---|---|
+| 404 | rozhovor server nezná, třeba po 30 minutách ticha nebo po nasazení. Pošli `POST /live/text` |
+| 409 | `{ "error": "superseded" }`, mezitím přišla další zpráva |
+| 422 | výsledky nepatří k otevřeným nástrojům, nebo model nedošel k odpovědi |
+
+Ostatní chyby jsou stejné jako u `POST /live/session`. Souběžných rozhovorů je
+nejvýš `LIVE_MAX_TEXT_SESSIONS` (default 50) a do `LIVE_MAX_SESSIONS` se nepočítají.
+
 ## Soukromí
 
 Server nikam nezapisuje, co kdo řekl, napsal, hledal nebo má na obrazovce, ani
-polohu. V logu jsou jen názvy nástrojů, velikosti, časy a kódy chyb.
+polohu. Napsaný rozhovor drží jen v paměti a po 30 minutách ticha ho zahodí. V logu jsou jen názvy nástrojů, velikosti, časy a kódy chyb.
