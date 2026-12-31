@@ -4,6 +4,7 @@ import type { ConnectClientEvent, ConnectServerEvent } from "openai/resources/li
 import { SidebandWS } from "openai/resources/live/sideband/ws";
 
 import { appGreetingText, writtenQuestionText } from "./app-instructions.js";
+import { buildCallConfig, CALL_CONNECTED, CALL_OPENING, callTiming, NO_BACKEND } from "./restaurant-call.js";
 import { type JsonRecord, type ToolContext } from "./tools.js";
 import {
   capToolPayload,
@@ -82,7 +83,7 @@ function readFunctionCall(event: ConnectServerEvent): PendingFunctionCall | null
 
 let client: OpenAI | null = null;
 
-function openaiClient(): OpenAI {
+export function openaiClient(): OpenAI {
   client ??= new OpenAI({ maxRetries: 0 });
   return client;
 }
@@ -103,6 +104,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
   /** Only the latest thing to say is repeated, or a late greeting would follow a question. */
   private speechSeq = 0;
   private closed = false;
+  private abandonedTimer: NodeJS.Timeout | null = null;
+  private heardSomebody = false;
 
   private constructor(
     id: string,
@@ -110,6 +113,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
     screen: string | null,
     forApp: boolean,
     private readonly openingQuestion: string | null,
+    /** Futrumi calls a restaurant, so the other side is the one who picks up. */
+    private readonly isRestaurantCall: boolean,
   ) {
     this.id = id;
     this.shortId = id.slice(-6);
@@ -125,16 +130,20 @@ export class LiveConciergeSession implements LiveSessionRecord {
       this.dispose();
     });
     this.startLifetimeTimer();
+    if (isRestaurantCall) this.startAbandonedTimer();
   }
 
   static async create(
     sdp: string,
     clientContext: LiveClientContext,
   ): Promise<{ result: LiveCreateResponse; session: LiveConciergeSession }> {
-    const limit = maxSessions();
+    // The demo call leaves one place for the guide in the app
+    const limit = clientContext.call ? Math.max(1, maxSessions() - 1) : maxSessions();
     if (liveSessionCount() >= limit) throw new LiveSessionLimitError(limit);
 
-    const sessionConfig = buildSessionConfig(clientContext);
+    const sessionConfig = clientContext.call
+      ? buildCallConfig(clientContext.call, clientContext.voice)
+      : buildSessionConfig(clientContext);
     const result = await openaiClient().live.create({
       session: sessionConfig,
       transport: { type: "webrtc", sdp },
@@ -152,6 +161,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
       clientContext.screen?.trim() || null,
       usesAppTools(clientContext),
       clientContext.question?.trim() || null,
+      Boolean(clientContext.call),
     );
     registerLiveSession(session);
     session.log(
@@ -214,6 +224,17 @@ export class LiveConciergeSession implements LiveSessionRecord {
     } catch (error) {
       console.error(`[live ${this.shortId}] session.close failed`, error);
     }
+    if (this.isRestaurantCall) setTimeout(() => this.dispose(), callTiming.closeMs).unref();
+  }
+
+  /** Without a connected browser Live may keep the session, and it would block the others. */
+  private startAbandonedTimer(): void {
+    this.abandonedTimer = setTimeout(() => {
+      if (this.heardSomebody) return;
+      this.log("nobody spoke, closing the call");
+      this.close();
+    }, callTiming.abandonedMs);
+    this.abandonedTimer.unref();
   }
 
   private startLifetimeTimer(): void {
@@ -259,7 +280,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
 
   /** Repeated while it comes before the audio of the call, which is when Live refuses it. */
   private async say(
-    type: "session.commentary.append" | "session.instructions.append",
+    type: "session.commentary.append" | "session.instructions.append" | "session.thinking.append",
     content: string,
   ): Promise<void> {
     const speech = (this.speechSeq += 1);
@@ -281,6 +302,10 @@ export class LiveConciergeSession implements LiveSessionRecord {
   /** The model waits for the user unless something is appended to the session. */
   private requestGreeting(): void {
     if (this.closed || this.greetingRequestedAt !== null) return;
+    if (this.isRestaurantCall) {
+      void this.openAfterSilence();
+      return;
+    }
     this.greetingRequestedAt = Date.now();
     if (this.openingQuestion) {
       this.ask(this.openingQuestion);
@@ -288,6 +313,16 @@ export class LiveConciergeSession implements LiveSessionRecord {
     }
     this.log("greeting requested");
     void this.say("session.commentary.append", this.state.usesAppTools ? appGreetingText() : greetingText());
+  }
+
+  /** The session starts before its audio flows, and only then can anybody break the silence. */
+  private async openAfterSilence(): Promise<void> {
+    await this.say("session.thinking.append", CALL_CONNECTED);
+    await new Promise((resolve) => setTimeout(resolve, callTiming.patienceMs));
+    if (this.closed || this.heardSomebody) return;
+    this.log("opening requested after silence");
+    this.greetingRequestedAt = Date.now();
+    await this.say("session.commentary.append", CALL_OPENING);
   }
 
   private noteGreetingSpoken(): void {
@@ -303,7 +338,11 @@ export class LiveConciergeSession implements LiveSessionRecord {
         this.log(`sideband attached to running session ${event.session.id}`);
         this.requestGreeting();
         return;
+      case "session.input_transcript.delta":
+        this.heardSomebody = true;
+        return;
       case "session.output_transcript.delta":
+        this.heardSomebody = true;
         this.noteGreetingSpoken();
         return;
       case "session.commentary.appended":
@@ -313,6 +352,9 @@ export class LiveConciergeSession implements LiveSessionRecord {
         return;
       case "session.delegation.created":
         this.log(`delegation ${event.delegation.target} ${event.delegation.id}`);
+        if (this.isRestaurantCall) {
+          this.ws.send({ type: "session.instructions.append", delegation_id: event.delegation.id, content: NO_BACKEND });
+        }
         return;
       case "session.updated":
         this.settleAck(event.client_event_id, null);
@@ -373,6 +415,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
       clearTimeout(this.lifetimeTimer);
       this.lifetimeTimer = null;
     }
+    if (this.abandonedTimer) clearTimeout(this.abandonedTimer);
     for (const eventId of [...this.pendingAcks.keys()]) {
       this.settleAck(eventId, new Error("Session closed before acknowledgement."));
     }

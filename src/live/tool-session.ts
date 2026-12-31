@@ -208,6 +208,8 @@ export interface LiveSessionRecord {
   setScreen(screen: string): Promise<unknown>;
   /** Answers a written question aloud. */
   ask?(question: string): void;
+  /** Gemini talks to the client directly, so only the client can close it. */
+  close?(): void;
 }
 
 const registry = new Map<string, LiveSessionRecord>();
