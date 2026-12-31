@@ -12,10 +12,14 @@ import { capToolPayload, LiveSessionLimitError, positiveIntEnv, ToolSessionState
 
 /** As long as the app keeps an answer when somebody leaves it. */
 const IDLE_MS = 30 * 60_000;
-const REQUEST_TIMEOUT_MS = 30_000;
-const MAX_OUTPUT_TOKENS = 4000;
-/** A question needs about five; more of them mean that the model goes round in circles. */
-const MAX_MODEL_CALLS = 12;
+/** Nobody tells the server that an answer was closed, so a quiet conversation gives way to a new one. */
+const QUIET_MS = 2 * 60_000;
+/** Even with the one retry the app gets its answer before it gives up after a minute. */
+const REQUEST_TIMEOUT_MS = 20_000;
+/** Includes what the model thinks before it writes. */
+const MAX_OUTPUT_TOKENS = 10_000;
+/** A question needs about five, a menu of every place a few more. In the last one the model has to answer with what it has. */
+const MAX_MODEL_CALLS = 16;
 const MAX_QUESTIONS = 30;
 
 const answerSchema = z.object({ note: z.string().nullable() });
@@ -36,6 +40,7 @@ export class SupersededError extends Error {}
 
 export class TextSessionError extends Error {}
 
+/** The one nobody has used for the longest comes first. */
 const sessions = new Map<string, TextSession>();
 
 export function getTextSession(id: string): TextSession | undefined {
@@ -54,6 +59,8 @@ export class TextSession {
   private running = new AbortController();
   private modelCalls = 0;
   private questions = 0;
+  private usedAt = 0;
+  private answered: { ids: string; turn: Promise<TextTurn> } | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
 
   private constructor(
@@ -65,18 +72,31 @@ export class TextSession {
 
   static create(client: OpenAI, context: LiveClientContext): TextSession {
     const limit = positiveIntEnv("LIVE_MAX_TEXT_SESSIONS", 50);
-    if (sessions.size >= limit) throw new LiveSessionLimitError(limit);
+    while (sessions.size >= limit) {
+      const [oldest] = sessions.values();
+      if (!oldest || Date.now() - oldest.usedAt < QUIET_MS) throw new LiveSessionLimitError(limit);
+      oldest.end();
+    }
     const session = new TextSession(client, context);
-    sessions.set(session.id, session);
     session.keepAlive();
     return session;
+  }
+
+  /** Otherwise the app starts another conversation, as with one the server has forgotten. */
+  get takesQuestions(): boolean {
+    return this.questions < MAX_QUESTIONS;
+  }
+
+  end(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.running.abort();
+    sessions.delete(this.id);
   }
 
   ask(question: string, screen?: string): Promise<TextTurn> {
     this.running.abort();
     this.running = new AbortController();
     this.questions += 1;
-    if (this.questions > MAX_QUESTIONS) throw new TextSessionError("Too many questions in one session.");
     if (screen) this.state.setScreen(screen);
     this.modelCalls = 0;
     // The model refuses a conversation where any of its calls stayed without an answer
@@ -89,13 +109,17 @@ export class TextSession {
   }
 
   answer(answers: ClientAnswer[]): Promise<TextTurn> {
+    const ids = answers.map((answer) => answer.call_id).sort().join();
+    // The app sends the results again when the connection drops before the answer comes
+    if (this.answered?.ids === ids) return this.answered.turn;
     const open = this.openCalls();
     const results = new Map(answers.map((answer) => [answer.call_id, answer.result]));
     if (open.length === 0 || !open.every((call) => results.has(call.call_id))) {
       throw new TextSessionError("The results don't belong to the open calls.");
     }
     this.input.push(...open.map((call) => output(call, results.get(call.call_id))));
-    return this.run(false);
+    this.answered = { ids, turn: this.run(false) };
+    return this.answered.turn;
   }
 
   private async run(startsWithSentence: boolean): Promise<TextTurn> {
@@ -116,7 +140,9 @@ export class TextSession {
           ),
           input: this.input,
           tools: WRITTEN_TOOLS as FunctionTool[],
-          tool_choice: showsSentence ? { type: "function", name: SENTENCE_TOOL.name } : "auto",
+          tool_choice: showsSentence
+            ? { type: "function", name: SENTENCE_TOOL.name }
+            : this.modelCalls < MAX_MODEL_CALLS ? "auto" : "none",
           parallel_tool_calls: false,
           reasoning: { effort: "low" },
           text: { verbosity: "low", format: zodTextFormat(answerSchema, "answer") },
@@ -172,11 +198,11 @@ export class TextSession {
   }
 
   private keepAlive(): void {
+    this.usedAt = Date.now();
+    sessions.delete(this.id);
+    sessions.set(this.id, this);
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      this.running.abort();
-      sessions.delete(this.id);
-    }, IDLE_MS);
+    this.idleTimer = setTimeout(() => this.end(), IDLE_MS);
     this.idleTimer.unref();
   }
 

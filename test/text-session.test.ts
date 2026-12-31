@@ -193,15 +193,22 @@ test("results have to belong to the open calls", async () => {
   const path = `/live/text/${first.session.id}/results`;
   assert.equal((await post(path, { results: [{ call_id: "other", result: {} }] })).status, 422);
   await turn(results(first));
-  assert.equal((await results(first)).status, 422, "the same results can't come twice");
   assert.equal(requests.length, 2);
 });
 
-test("a model going round in circles is stopped", async () => {
-  replies = Array.from({ length: 20 }, () => call("get_screen_context"));
-  const response = await post("/live/text", { question: "oběd" });
-  assert.equal(response.status, 422);
-  assert.equal(requests.length, 12);
+test("results sent again after a lost connection get the same answer", async () => {
+  replies = [sentence("Oběd"), answer("Nevíme.")];
+  const first = await turn(post("/live/text", { question: "oběd" }));
+  const [lost, repeated] = await Promise.all([turn(results(first)), turn(results(first))]);
+  assert.deepEqual(repeated, lost);
+  assert.equal((await turn(results(first))).note, "Nevíme.");
+  assert.equal(requests.length, 2);
+});
+
+test("a model going round in circles has to answer with what it has", async () => {
+  replies = [...Array.from({ length: 15 }, () => call("get_screen_context")), answer("Zbytek nevíme.")];
+  assert.equal((await turn(post("/live/text", { question: "oběd" }))).note, "Zbytek nevíme.");
+  assert.deepEqual(requests.slice(-2).map(({ tool_choice }) => tool_choice), ["auto", "none"]);
 });
 
 test("a failure of the provider reaches the app and the conversation goes on", async () => {
@@ -226,15 +233,38 @@ test("the text is refused without a code, a question or a known session", async 
   assert.equal(requests.length, 0);
 });
 
-test("too many conversations at once are refused", async () => {
+test("a full server refuses a conversation, unless another one is quiet", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.now() + 5 * 60_000 });
   process.env.LIVE_MAX_TEXT_SESSIONS = "1";
-  replies = [sentence("Oběd")];
+  replies = [sentence("Oběd"), sentence("Večeře")];
   try {
-    await post("/live/text", { question: "oběd" });
+    const first = await turn(post("/live/text", { question: "oběd" }));
     assert.equal((await post("/live/text", { question: "večeře" })).status, 429);
+    context.mock.timers.tick(2 * 60_000);
+    await turn(post("/live/text", { question: "večeře" }));
+    assert.equal((await results(first)).status, 404);
   } finally {
     delete process.env.LIVE_MAX_TEXT_SESSIONS;
   }
+});
+
+test("a conversation that fails at the start takes no place", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.now() + 15 * 60_000 });
+  process.env.LIVE_MAX_TEXT_SESSIONS = "1";
+  replies = [{ status: 404, error: { code: "model_not_found", message: "No model" } }, sentence("Oběd")];
+  try {
+    assert.equal((await post("/live/text", { question: "oběd" })).status, 502, "404 would mean a forgotten conversation");
+    await turn(post("/live/text", { question: "oběd" }));
+  } finally {
+    delete process.env.LIVE_MAX_TEXT_SESSIONS;
+  }
+});
+
+test("after thirty questions the app starts another conversation", async () => {
+  replies = Array.from({ length: 30 }, () => sentence("Oběd"));
+  const { session } = await turn(post("/live/text", { question: "oběd" }));
+  for (let index = 1; index < 30; index += 1) await turn(post(`/live/text/${session.id}/question`, { text: "levněji" }));
+  assert.equal((await post(`/live/text/${session.id}/question`, { text: "levněji" })).status, 404);
 });
 
 test("nothing anybody wrote ends up in the logs", async () => {

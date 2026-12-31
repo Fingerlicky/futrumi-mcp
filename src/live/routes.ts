@@ -116,9 +116,8 @@ const requireAccessCode: MiddlewareHandler = async (c, next) => {
 };
 
 function upstreamStatus(status: number | undefined): ContentfulStatusCode {
-  // To the client 401 means its own access code, not our key
-  if (status === 401) return 502;
-  if (typeof status === "number" && status >= 400 && status <= 599) {
+  // To the client the other 4xx mean its own request: 401 a wrong access code, 404 a forgotten session
+  if (status === 429 || (typeof status === "number" && status >= 500 && status <= 599)) {
     return status as ContentfulStatusCode;
   }
   return 502;
@@ -384,12 +383,15 @@ liveRoutes.post("/live/text", async (c) => {
   } catch (error) {
     return openaiFailure(c, error, "text", "The question could not be answered.");
   }
-  return textTurn(c, session, async () => session.ask(question));
+  const response = await textTurn(c, session, async () => session.ask(question));
+  // The app has no id to come back with
+  if (!response.ok) session.end();
+  return response;
 });
 
 liveRoutes.post("/live/text/:id/question", async (c) => {
   const session = getTextSession(c.req.param("id"));
-  if (!session) return c.json({ error: "Unknown session." }, 404);
+  if (!session?.takesQuestions) return c.json({ error: "Unknown session." }, 404);
   const parsed = textQuestionSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) {
     return c.json({ error: "Invalid request body.", detail: z.prettifyError(parsed.error) }, 400);
