@@ -78,6 +78,7 @@ export const APP_CLIENT_TOOLS: FunctionTool[] = [
           additionalProperties: false,
         },
       },
+      date: { type: "string", description: "YYYY-MM-DD, když uživatel nechce jít dnes. Podniky pak ukážou otevírací dobu toho dne." },
     },
     ["items"],
   ),
@@ -264,8 +265,15 @@ export const APP_LIVE_TOOLS: FunctionTool[] = [
 /** Nobody hangs up on a written question. */
 export const WRITTEN_TOOLS: FunctionTool[] = [
   SENTENCE_TOOL,
-  ...APP_LIVE_TOOLS.filter((tool) => tool.name !== "end_call"),
+  ...APP_LIVE_TOOLS.filter((tool) => tool.name !== "end_call").map((tool) => (tool.name === "show_results" ? withNote(tool) : tool)),
 ];
+
+/** A note that came only after the places would push them down under the finger. */
+function withNote(tool: FunctionTool): FunctionTool {
+  const parameters = tool.parameters as JsonRecord & { properties: JsonRecord };
+  const note = { type: "string", description: "Poznámka nad podniky, když nesplňují celou větu nebo když něco nevíme. Jinak vynech." };
+  return { ...tool, parameters: { ...parameters, properties: { ...parameters.properties, note } } };
+}
 
 export const APP_LIVE_TOOL_NAMES = new Set(APP_LIVE_TOOLS.map((tool) => tool.name));
 

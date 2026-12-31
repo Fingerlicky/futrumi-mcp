@@ -146,6 +146,7 @@ test("a written question shows the sentence first and lets the app look things u
   assert.ok(!instructions.includes("49.195"), "the exact place stays out of the instructions");
   assert.equal(store, false);
   assert.ok(!tools.some(({ name }) => name === "end_call"));
+  assert.match(JSON.stringify(tools.find(({ name }) => name === "show_results")), /"note"/);
 
   const conversation = input(3);
   assert.deepEqual(conversation[0], { role: "user", content: "phoo v brne" });
