@@ -227,7 +227,7 @@ async function prepareLine() {
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
   const peer = new RTCPeerConnection();
-  const prepared = { microphone, peer, channel: null, sdp: null, turns: [], startedAt: 0, clock: null, ended: null, limit: null };
+  const prepared = { microphone, peer, channel: null, sdp: null, session: null, turns: [], clock: null, ended: null };
   for (const track of microphone.getAudioTracks()) {
     track.enabled = false;
     peer.addTrack(track, microphone);
@@ -248,7 +248,13 @@ async function prepareLine() {
     prepared.ended?.();
     if (line === prepared) finishCall();
   });
-  await peer.setLocalDescription(await peer.createOffer());
+  try {
+    await peer.setLocalDescription(await peer.createOffer());
+  } catch (error) {
+    for (const track of microphone.getTracks()) track.stop();
+    peer.close();
+    throw error;
+  }
   await gathered(peer);
   prepared.sdp = peer.localDescription.sdp;
   return prepared;
@@ -272,27 +278,53 @@ function post(path, body) {
   });
 }
 
+/** The data channel closes only a call that got connected, this one closes any. */
+function endSession(id) {
+  if (!id) return;
+  fetch("/live/session/" + encodeURIComponent(id), {
+    method: "DELETE",
+    keepalive: true,
+    headers: { "x-live-access-code": $("code").value.trim() },
+  }).catch(() => {});
+}
+
 function hangUpLine() {
   const old = line;
   line = null;
   stopRinging();
   if (!old) return;
   clearInterval(old.clock);
+  endSession(old.session);
   for (const track of old.microphone.getTracks()) track.stop();
   old.peer.close();
   $("audio").srcObject = null;
 }
 
 function hear(from, event) {
+  if (event.type === "session.started") return connected(from);
   if (event.type === "session.input_transcript.delta") return write(from, "restaurant", event.delta);
   if (event.type === "session.output_transcript.delta") return write(from, "futrumi", event.delta);
   if (event.type === "session.closed") {
+    from.session = null;
     from.ended?.();
     if (line === from) finishCall();
   }
 }
 
+/** Words said before this are lost, so nobody is asked to speak sooner. */
+function connected(from) {
+  if (from.clock || from !== line || from.finishing) return;
+  const startedAt = Date.now();
+  from.clock = setInterval(() => {
+    const seconds = Math.floor((Date.now() - startedAt) / 1000);
+    $("timer").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  }, 500);
+  $("callState").textContent = "Jsi na lince";
+  $("hint").hidden = from.turns.length > 0;
+}
+
 function write(from, who, text) {
+  connected(from);
   let turn = from.turns.at(-1);
   if (!turn || turn.who !== who) {
     turn = { who, text: "" };
@@ -321,11 +353,15 @@ function bubble({ who, text }) {
 
 let ringing = null;
 
-function startRinging() {
+/** Safari lets a page make sounds only from a context created by a tap. */
+function openSpeaker() {
   const AudioContext = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContext) return;
-  const context = new AudioContext();
+  return AudioContext ? new AudioContext() : null;
+}
+
+function startRinging(context) {
   const beep = () => {
+    if (!context) return;
     for (const [delay, pitch] of [[0, 660], [0.18, 880], [0.36, 660], [0.54, 880]]) {
       const tone = context.createOscillator();
       const volume = context.createGain();
@@ -338,6 +374,7 @@ function startRinging() {
       tone.stop(at + 0.17);
     }
   };
+  void context?.resume();
   beep();
   ringing = { context, timer: setInterval(beep, 2000), giveUp: setTimeout(nobodyAnswered, 45000) };
 }
@@ -346,7 +383,7 @@ function stopRinging() {
   if (!ringing) return;
   clearInterval(ringing.timer);
   clearTimeout(ringing.giveUp);
-  void ringing.context.close();
+  void ringing.context?.close();
   ringing = null;
 }
 
@@ -361,16 +398,22 @@ async function ring() {
   }
   request = { place: $("place").value.trim(), wish: $("wish").value.trim() };
   if ($("guest").value.trim()) request.guest_name = $("guest").value.trim();
-  startRinging();
+  const speaker = openSpeaker();
   preparing = true;
   try {
     line = await prepareLine();
   } catch (error) {
     console.warn(error);
-    return fail("Bez mikrofonu to nepůjde. Povol ho téhle stránce a zkus to znovu.");
+    void speaker?.close();
+    return fail(
+      ["NotAllowedError", "NotFoundError", "NotReadableError"].includes(error.name)
+        ? "Bez mikrofonu to nepůjde. Povol ho téhle stránce a zkus to znovu."
+        : "Hovor se nepodařilo připravit. Zkus to znovu.",
+    );
   } finally {
     preparing = false;
   }
+  startRinging(speaker);
   $("ringPlace").textContent = "do podniku " + request.place;
   $("hint").textContent = "Ozvi se jako v podniku, třeba „" + request.place + ", dobrý den“.";
   drawRole();
@@ -382,11 +425,15 @@ async function answerCall() {
   if (!current) return;
   stopRinging();
   $("talk").replaceChildren($("hint"));
-  $("hint").hidden = false;
+  $("hint").hidden = true;
   $("unmute").hidden = true;
   $("callState").textContent = "Spojuju…";
   $("timer").textContent = "0:00";
-  $("hang").disabled = false;
+  // It stands where the button to pick up was, so a double tap would hang up
+  $("hang").disabled = true;
+  setTimeout(() => {
+    if (line === current && !current.finishing) $("hang").disabled = false;
+  }, 700);
   show("call");
   let response;
   let body;
@@ -394,9 +441,11 @@ async function answerCall() {
     response = await post("/live/session", { sdp: current.sdp, client: "web", call: request });
     body = await response.json().catch(() => ({}));
   } catch {
-    return fail("Nejde se spojit. Zkontroluj internet a zkus to znovu.");
+    if (line === current) fail("Nejde se spojit. Zkontroluj internet a zkus to znovu.");
+    return;
   }
-  if (line !== current) return;
+  if (line !== current) return endSession(body.session?.id);
+  current.session = body.session?.id;
   if (response.status === 401) return fail("Tenhle kód neplatí.", "code");
   if (body.error === "provider_billing") return fail("U OpenAI došel kredit, bez něj hovor nejde.");
   if (response.status === 429) return fail("Teď volá moc lidí najednou. Zkus to za chvíli.");
@@ -406,16 +455,11 @@ async function answerCall() {
     await current.peer.setRemoteDescription({ type: "answer", sdp: body.transport.sdp });
   } catch (error) {
     console.warn(error);
-    return fail("Hovor se nepodařilo spojit. Zkus to za chvíli znovu.");
+    if (line === current) fail("Hovor se nepodařilo spojit. Zkus to za chvíli znovu.");
+    return;
   }
-  if (line !== current) return;
+  if (line !== current || current.finishing) return;
   for (const track of current.microphone.getAudioTracks()) track.enabled = true;
-  current.startedAt = Date.now();
-  current.clock = setInterval(() => {
-    const seconds = Math.floor((Date.now() - current.startedAt) / 1000);
-    $("timer").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-  }, 500);
-  $("callState").textContent = "Jsi na lince";
 }
 
 /** The last words are still on their way when somebody hangs up, so the line closes only after them. */
@@ -560,9 +604,12 @@ $("edit").addEventListener("click", () => {
   $("go").disabled = false;
   show("start");
 });
-addEventListener("pagehide", () => {
-  if (line?.channel.readyState === "open") line.channel.send(JSON.stringify({ type: "session.close" }));
-  hangUpLine();
+addEventListener("pagehide", hangUpLine);
+// A call left running in the background would cost money and nobody would be on it
+let away = null;
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(away);
+  if (document.hidden) away = setTimeout(() => void finishCall(), 30000);
 });
 </script>
 </body>

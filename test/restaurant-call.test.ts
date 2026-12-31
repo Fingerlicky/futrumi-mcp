@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 
 import { CALL_PAGE } from "../src/live/call-page.js";
 import { withCheckedQuotes } from "../src/live/call-outcome.js";
+import { callTiming } from "../src/live/restaurant-call.js";
 import { liveRoutes } from "../src/live/routes.js";
 import { getLiveSession } from "../src/live/tool-session.js";
 
@@ -22,6 +23,8 @@ let sideband: WebSocket | null = null;
 let requests: { url: string; body: Message }[] = [];
 let received: Message[] = [];
 let modelAnswer = "";
+let audioFlows = true;
+let confirmsClosing = true;
 let logs: string[] = [];
 const realLog = console.log;
 const realError = console.error;
@@ -43,6 +46,8 @@ async function until<T>(value: () => T | undefined | null | false, what: string,
   }
   throw new Error(`Timed out waiting for ${what}.`);
 }
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const post = (path: string, body: Message, headers: Record<string, string> = {}) =>
   liveRoutes.request(path, {
@@ -78,7 +83,10 @@ before(async () => {
     socket.on("message", (data) => {
       const message = JSON.parse(String(data)) as Message;
       received.push(message);
-      if (String(message.type).endsWith(".append")) send({ type: `${String(message.type)}ed`, client_event_id: message.event_id });
+      if (message.type === "session.close" && confirmsClosing) send({ type: "session.closed", reason: "requested", usage: {} });
+      if (!String(message.type).endsWith(".append")) return;
+      if (!audioFlows) send({ type: "error", error: { code: "context_injection_incomplete", client_event_id: message.event_id } });
+      else send({ type: `${String(message.type)}ed`, client_event_id: message.event_id });
     });
   });
   server.listen(0, "127.0.0.1");
@@ -94,6 +102,9 @@ after(() => {
 
 beforeEach(() => {
   delete process.env.LIVE_ACCESS_CODES;
+  Object.assign(callTiming, { patienceMs: 300, abandonedMs: 30_000, closeMs: 200 });
+  audioFlows = true;
+  confirmsClosing = true;
   requests = [];
   received = [];
   sideband = null;
@@ -106,7 +117,7 @@ beforeEach(() => {
 afterEach(async () => {
   console.log = realLog;
   console.error = realError;
-  sideband?.close();
+  for (const socket of sockets.clients) socket.close();
   await until(() => !getLiveSession(SESSION_ID), "the session to end");
 });
 
@@ -125,16 +136,67 @@ test("a call gets the rules of a phone call and what the guest wants, not the gu
 test("whoever picks up speaks first", async () => {
   await startCall();
   send({ type: "session.input_transcript.delta", delta: "Na Výtoni, dobrý den" });
-  await new Promise((resolve) => setTimeout(resolve, 4500));
+  await pause(600);
   assert.equal(sent("session.commentary.append").length, 0);
 });
 
 test("silence on the line is broken by saying who calls", async () => {
   await startCall();
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await pause(150);
   assert.equal(sent("session.commentary.append").length, 0);
-  const opening = await until(() => sent("session.commentary.append")[0], "the opening", 5000);
+  const opening = await until(() => sent("session.commentary.append")[0], "the opening");
   assert.match(String(opening.content), /umělá inteligence/);
+});
+
+test("the patience starts only once the audio of the call flows", async () => {
+  audioFlows = false;
+  await startCall();
+  await pause(700);
+  audioFlows = true;
+  const connected = await until(() => sent("session.thinking.append").length >= 3, "the line to open");
+  assert.ok(connected);
+  assert.equal(sent("session.commentary.append").length, 0);
+  send({ type: "session.input_transcript.delta", delta: "Na Výtoni, dobrý den" });
+  await pause(600);
+  assert.equal(sent("session.commentary.append").length, 0);
+});
+
+test("a call left before it connected ends by itself, even when nobody confirms it", async () => {
+  Object.assign(callTiming, { abandonedMs: 150 });
+  audioFlows = false;
+  confirmsClosing = false;
+  await startCall();
+  await until(() => sent("session.close")[0], "the close");
+  await until(() => !getLiveSession(SESSION_ID), "the session to end");
+});
+
+test("a call somebody talks in is not taken for abandoned", async () => {
+  Object.assign(callTiming, { abandonedMs: 150 });
+  await startCall();
+  send({ type: "session.input_transcript.delta", delta: "Dobrý den" });
+  await pause(400);
+  assert.equal(sent("session.close").length, 0);
+});
+
+test("whoever leaves early can end the session, with the access code", async () => {
+  await startCall();
+  process.env.LIVE_ACCESS_CODES = "abc";
+  const end = (headers: Record<string, string>) => liveRoutes.request(`/live/session/${SESSION_ID}`, { method: "DELETE", headers });
+  assert.equal((await end({})).status, 401);
+  assert.equal(sent("session.close").length, 0);
+  assert.equal((await end({ "x-live-access-code": "abc" })).status, 204);
+  await until(() => !getLiveSession(SESSION_ID), "the session to end");
+});
+
+test("calls leave a place for the guide in the app", async () => {
+  process.env.LIVE_MAX_SESSIONS = "2";
+  try {
+    await startCall();
+    assert.equal((await post("/live/session", { sdp: "v=0", call: CALL })).status, 429);
+    assert.equal((await post("/live/session", { sdp: "v=0", client: "ios" })).status, 201);
+  } finally {
+    delete process.env.LIVE_MAX_SESSIONS;
+  }
 });
 
 test("a delegation during a call is answered at once", async () => {
@@ -176,7 +238,24 @@ test("only what the restaurant really said is quoted", () => {
     },
     [...TURNS],
   );
-  assert.deepEqual(facts.map((fact) => fact.quote), ["V sedm ne, až od osmi.", null, null, "Jo, pro"]);
+  assert.deepEqual(facts.map((fact) => fact.quote), ["V sedm ne, až od osmi.", null, null, "Jo, pro dva."]);
+});
+
+test("a cut quote is shown with the rest of its sentence, so it can't say the opposite", () => {
+  const fact = { label: "Čas", value: "19:00", quote: "V sedm" };
+  const raw = { status: "partly" as const, headline: "", facts: [fact], unresolved: [], next: null };
+  assert.equal(withCheckedQuotes(raw, [...TURNS]).facts[0]?.quote, "V sedm ne, až");
+});
+
+test("nothing is arranged on words the restaurant never said", () => {
+  const fact = (quote: string) => ({ label: "Čas", value: "20:00", quote });
+  const raw = { status: "arranged" as const, headline: "Stůl máš v osm", unresolved: [], next: null };
+  assert.equal(withCheckedQuotes({ ...raw, facts: [fact("od osmi")] }, [...TURNS]).headline, "Stůl máš v osm");
+  for (const facts of [[], [fact("od osmi"), fact("platí to")]]) {
+    const outcome = withCheckedQuotes({ ...raw, facts }, [...TURNS]);
+    assert.equal(outcome.status, "partly");
+    assert.equal(outcome.headline, "Radši si to ještě ověř");
+  }
 });
 
 test("the outcome comes from the transcript and stays out of the logs", async () => {
@@ -189,7 +268,7 @@ test("the outcome comes from the transcript and stays out of the logs", async ()
   });
   const response = await post("/live/outcome", { call: CALL, turns: [...TURNS] });
   assert.equal(response.status, 200);
-  assert.deepEqual(((await response.json()) as { facts: unknown }).facts, [{ label: "Čas", value: "20:00", quote: "od osmi" }]);
+  assert.deepEqual(((await response.json()) as { facts: unknown }).facts, [{ label: "Čas", value: "20:00", quote: "od osmi." }]);
   const body = requests[0]?.body as Message & { text: { format: Message } };
   assert.equal(body.store, false);
   assert.equal(body.text.format.type, "json_schema");
@@ -202,6 +281,8 @@ test("the outcome comes from the transcript and stays out of the logs", async ()
 
 test("the outcome needs the access code and something the restaurant said", async () => {
   assert.equal((await post("/live/outcome", { call: CALL, turns: [TURNS[1]] })).status, 400);
+  const long = { who: "restaurant", text: "a".repeat(11_000) };
+  assert.equal((await post("/live/outcome", { call: CALL, turns: [long, long] })).status, 400);
   process.env.LIVE_ACCESS_CODES = "abc";
   assert.equal((await post("/live/outcome", { call: CALL, turns: [...TURNS] })).status, 401);
   assert.equal((await post("/live/outcome", { call: CALL, turns: [TURNS[1]] }, { "x-live-access-code": "abc" })).status, 400);

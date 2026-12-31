@@ -250,6 +250,12 @@ liveRoutes.post("/live/session", async (c) => {
   }
 });
 
+/** For a client that leaves before its data channel opens and so cannot send session.close. */
+liveRoutes.delete("/live/session/:id", (c) => {
+  getLiveSession(c.req.param("id"))?.close?.();
+  return c.body(null, 204);
+});
+
 liveRoutes.post("/live/session/:id/context", async (c) => {
   const session = getLiveSession(c.req.param("id"));
   if (!session) return c.json({ error: "Unknown session." }, 404);

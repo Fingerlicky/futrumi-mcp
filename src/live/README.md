@@ -159,14 +159,19 @@ otevřel `GET /live/zavolat`. Žádná telefonní linka v tom není.
 
 Pravidla hovoru jsou v `restaurant-call.ts`: hned na začátku řekne, že je umělá
 inteligence, dohodne jen to, co host napsal, a nic si nedomýšlí. Nástroje průvodce
-nemá. Čeká, až se podnik ozve, a teprve po 4 s ticha začne sám. `call` jde jen
-s `provider: "openai"` a bez `question` a `app_tools`.
+nemá. Čeká, až se podnik ozve, a teprve po 4 s ticha od spojení zvuku začne sám.
+`call` jde jen s `provider: "openai"` a bez `question` a `app_tools`.
+
+Telefonát nesmí zabrat všechna místa, jedno z `LIVE_MAX_SESSIONS` nechává průvodci.
+Když do 30 s nikdo nepromluví, server ho ukončí. Kdo odejde dřív, než se otevře
+datový kanál, ukončí session přes `DELETE /live/session/{id}` (vždy 204).
 
 `POST /live/outcome` (stejný přístupový kód) z přepisu sepíše, co z hovoru pro
 hosta plyne: `{ "call": {…}, "turns": [{ "who": "restaurant", "text": "…" }] }`
 vrátí `status`, `headline`, `facts` (`label`, `value`, `quote`), `unresolved`
-a `next`. `quote` je `null`, když taková slova podnik v přepisu neřekl. Nic
-z hovoru se neukládá ani neloguje.
+a `next`. `quote` je celá věta podniku z přepisu, nebo `null`, když nic takového
+neřekl. S takovým údajem nemůže být `status` `arranged`. Přepis smí mít nejvýš
+20 000 znaků. Nic z hovoru se neukládá ani neloguje.
 
 ## `POST /live/session/{id}/context`
 
