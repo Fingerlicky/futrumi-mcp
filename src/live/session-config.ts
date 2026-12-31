@@ -5,6 +5,7 @@ import {
   APP_FRONTEND_INSTRUCTIONS,
 } from "./app-instructions.js";
 import { APP_LIVE_TOOLS, APP_TOOLS_VERSION } from "./app-tools.js";
+import type { RestaurantCall } from "./restaurant-call.js";
 import { GASTRO_ALLUSIONS, TONE_RULES } from "./tone.js";
 import { LIVE_TOOLS } from "./tools.js";
 
@@ -80,6 +81,8 @@ export interface LiveClientContext {
   appTools?: number;
   /** Written in the search or tapped, so the call opens with its answer. */
   question?: string;
+  /** Futrumi calls a restaurant instead of talking to the user. */
+  call?: RestaurantCall;
 }
 
 export function usesAppTools(context: LiveClientContext): boolean {

@@ -145,6 +145,29 @@ který ještě nezazněl, zruší. V logu jsou k tomu řádky `greeting requeste
 `session.commentary.append acked` a
 `greeting spoken (+Xms)`.
 
+### Futrumi volá do podniku (`call`)
+
+Zkouška, ne hotová funkce: Futrumi telefonuje za hosta a číšníka hraje ten, kdo
+otevřel `GET /live/zavolat`. Žádná telefonní linka v tom není.
+
+`POST /live/session` s `call` místo průvodce založí telefonát:
+
+```json
+{ "sdp": "…", "client": "web",
+  "call": { "place": "Na Výtoni", "wish": "Stůl pro dva v sobotu v sedm", "guest_name": "Novák" } }
+```
+
+Pravidla hovoru jsou v `restaurant-call.ts`: hned na začátku řekne, že je umělá
+inteligence, dohodne jen to, co host napsal, a nic si nedomýšlí. Nástroje průvodce
+nemá. Čeká, až se podnik ozve, a teprve po 4 s ticha začne sám. `call` jde jen
+s `provider: "openai"` a bez `question` a `app_tools`.
+
+`POST /live/outcome` (stejný přístupový kód) z přepisu sepíše, co z hovoru pro
+hosta plyne: `{ "call": {…}, "turns": [{ "who": "restaurant", "text": "…" }] }`
+vrátí `status`, `headline`, `facts` (`label`, `value`, `quote`), `unresolved`
+a `next`. `quote` je `null`, když taková slova podnik v přepisu neřekl. Nic
+z hovoru se neukládá ani neloguje.
+
 ## `POST /live/session/{id}/context`
 
 Aktuální obrazovka uživatele. Volej při vstupu na detail podniku/experta a při

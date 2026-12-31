@@ -4,6 +4,7 @@ import type { ConnectClientEvent, ConnectServerEvent } from "openai/resources/li
 import { SidebandWS } from "openai/resources/live/sideband/ws";
 
 import { appGreetingText, writtenQuestionText } from "./app-instructions.js";
+import { buildCallConfig, CALL_OPENING, CALL_OPENING_PATIENCE_MS, NO_BACKEND } from "./restaurant-call.js";
 import { type JsonRecord, type ToolContext } from "./tools.js";
 import {
   capToolPayload,
@@ -82,7 +83,7 @@ function readFunctionCall(event: ConnectServerEvent): PendingFunctionCall | null
 
 let client: OpenAI | null = null;
 
-function openaiClient(): OpenAI {
+export function openaiClient(): OpenAI {
   client ??= new OpenAI({ maxRetries: 0 });
   return client;
 }
@@ -103,6 +104,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
   /** Only the latest thing to say is repeated, or a late greeting would follow a question. */
   private speechSeq = 0;
   private closed = false;
+  private openingTimer: NodeJS.Timeout | null = null;
+  private heardSomebody = false;
 
   private constructor(
     id: string,
@@ -110,6 +113,8 @@ export class LiveConciergeSession implements LiveSessionRecord {
     screen: string | null,
     forApp: boolean,
     private readonly openingQuestion: string | null,
+    /** Futrumi calls a restaurant, so the other side is the one who picks up. */
+    private readonly isRestaurantCall: boolean,
   ) {
     this.id = id;
     this.shortId = id.slice(-6);
@@ -134,7 +139,9 @@ export class LiveConciergeSession implements LiveSessionRecord {
     const limit = maxSessions();
     if (liveSessionCount() >= limit) throw new LiveSessionLimitError(limit);
 
-    const sessionConfig = buildSessionConfig(clientContext);
+    const sessionConfig = clientContext.call
+      ? buildCallConfig(clientContext.call, clientContext.voice)
+      : buildSessionConfig(clientContext);
     const result = await openaiClient().live.create({
       session: sessionConfig,
       transport: { type: "webrtc", sdp },
@@ -152,6 +159,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
       clientContext.screen?.trim() || null,
       usesAppTools(clientContext),
       clientContext.question?.trim() || null,
+      Boolean(clientContext.call),
     );
     registerLiveSession(session);
     session.log(
@@ -281,6 +289,10 @@ export class LiveConciergeSession implements LiveSessionRecord {
   /** The model waits for the user unless something is appended to the session. */
   private requestGreeting(): void {
     if (this.closed || this.greetingRequestedAt !== null) return;
+    if (this.isRestaurantCall) {
+      this.openAfterSilence();
+      return;
+    }
     this.greetingRequestedAt = Date.now();
     if (this.openingQuestion) {
       this.ask(this.openingQuestion);
@@ -288,6 +300,16 @@ export class LiveConciergeSession implements LiveSessionRecord {
     }
     this.log("greeting requested");
     void this.say("session.commentary.append", this.state.usesAppTools ? appGreetingText() : greetingText());
+  }
+
+  private openAfterSilence(): void {
+    this.openingTimer ??= setTimeout(() => {
+      if (this.closed || this.heardSomebody) return;
+      this.log("opening requested after silence");
+      this.greetingRequestedAt = Date.now();
+      void this.say("session.commentary.append", CALL_OPENING);
+    }, CALL_OPENING_PATIENCE_MS);
+    this.openingTimer.unref?.();
   }
 
   private noteGreetingSpoken(): void {
@@ -303,7 +325,11 @@ export class LiveConciergeSession implements LiveSessionRecord {
         this.log(`sideband attached to running session ${event.session.id}`);
         this.requestGreeting();
         return;
+      case "session.input_transcript.delta":
+        this.heardSomebody = true;
+        return;
       case "session.output_transcript.delta":
+        this.heardSomebody = true;
         this.noteGreetingSpoken();
         return;
       case "session.commentary.appended":
@@ -313,6 +339,9 @@ export class LiveConciergeSession implements LiveSessionRecord {
         return;
       case "session.delegation.created":
         this.log(`delegation ${event.delegation.target} ${event.delegation.id}`);
+        if (this.isRestaurantCall) {
+          this.ws.send({ type: "session.instructions.append", delegation_id: event.delegation.id, content: NO_BACKEND });
+        }
         return;
       case "session.updated":
         this.settleAck(event.client_event_id, null);
@@ -373,6 +402,7 @@ export class LiveConciergeSession implements LiveSessionRecord {
       clearTimeout(this.lifetimeTimer);
       this.lifetimeTimer = null;
     }
+    if (this.openingTimer) clearTimeout(this.openingTimer);
     for (const eventId of [...this.pendingAcks.keys()]) {
       this.settleAck(eventId, new Error("Session closed before acknowledgement."));
     }

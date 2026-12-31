@@ -4,6 +4,8 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import OpenAI from "openai";
 import { z } from "zod";
 
+import { CALL_PAGE } from "./call-page.js";
+import { outcomeRequestSchema, summarizeCall } from "./call-outcome.js";
 import { DEMO_PAGE } from "./demo-page.js";
 import {
   GeminiLiveSession,
@@ -11,7 +13,8 @@ import {
   geminiConfigured,
   geminiModel,
 } from "./gemini-session.js";
-import { LiveConciergeSession } from "./live-session.js";
+import { LiveConciergeSession, openaiClient } from "./live-session.js";
+import { restaurantCallSchema } from "./restaurant-call.js";
 import { BUILT_IN_VOICES, DEFAULT_GEMINI_VOICE, GEMINI_VOICES, roughLocation } from "./session-config.js";
 import {
   capToolPayload,
@@ -43,6 +46,7 @@ const sessionRequestSchema = z
     screen: z.string().max(SCREEN_MAX_CHARS).optional(),
     app_tools: z.number().int().nonnegative().optional(),
     question: z.string().trim().max(QUESTION_MAX_CHARS).optional(),
+    call: restaurantCallSchema.optional(),
   })
   // Gemini has no WebRTC path: the client opens the websocket itself with the
   // ephemeral token, so there is no offer to exchange.
@@ -53,6 +57,10 @@ const sessionRequestSchema = z
   .refine((body) => body.provider !== "gemini" || !body.question, {
     message: "question is only for the openai provider.",
     path: ["question"],
+  })
+  .refine((body) => !body.call || (body.provider === "openai" && !body.question && !body.app_tools), {
+    message: "call is only for the openai provider and stands alone.",
+    path: ["call"],
   });
 
 const contextRequestSchema = z.object({
@@ -131,7 +139,10 @@ liveRoutes.use("/live/session", requireAccessCode);
 liveRoutes.use("/live/session/*", requireAccessCode);
 liveRoutes.use("/live/session/*", bodyLimit({ maxSize: BODY_MAX_BYTES }));
 
+liveRoutes.use("/live/outcome", requireAccessCode, bodyLimit({ maxSize: BODY_MAX_BYTES }));
+
 liveRoutes.get("/live/demo", (c) => c.html(DEMO_PAGE));
+liveRoutes.get("/live/zavolat", (c) => c.html(CALL_PAGE));
 
 liveRoutes.get("/live/voices", (c) => {
   const provider = c.req.query("provider");
@@ -168,6 +179,7 @@ liveRoutes.post("/live/session", async (c) => {
     screen: parsed.data.screen,
     appTools: parsed.data.app_tools,
     question: parsed.data.question,
+    call: parsed.data.call,
   };
 
   if (parsed.data.provider === "gemini") {
@@ -322,6 +334,26 @@ liveRoutes.post("/live/session/:id/client-result", async (c) => {
 
   session.state.deliverClientResult(parsed.data.call_id, parsed.data.result);
   return c.body(null, 204);
+});
+
+/** What a finished call to a restaurant means for the guest. */
+liveRoutes.post("/live/outcome", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = outcomeRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "Invalid request body.", detail: z.prettifyError(parsed.error) }, 400);
+  }
+  if (!process.env.OPENAI_API_KEY?.trim()) {
+    return c.json({ error: "OPENAI_API_KEY is not set on the server." }, 503);
+  }
+  try {
+    return c.json(await summarizeCall(openaiClient(), parsed.data), 200);
+  } catch (error) {
+    // The message can quote the call
+    console.error(`[live] outcome failed (${error instanceof Error ? error.name : "unknown"})`);
+    if (error instanceof OpenAI.APIError && isBillingError(error)) return c.json({ error: "provider_billing" }, 503);
+    return c.json({ error: "outcome_failed" }, 502);
+  }
 });
 
 liveRoutes.get("/live/session/:id/choices", (c) => {
