@@ -78,6 +78,7 @@ export const APP_CLIENT_TOOLS: FunctionTool[] = [
           additionalProperties: false,
         },
       },
+      date: { type: "string", description: "YYYY-MM-DD, když uživatel nechce jít dnes. Podniky pak ukážou otevírací dobu toho dne." },
     },
     ["items"],
   ),
@@ -205,6 +206,36 @@ export const APP_CLIENT_TOOLS: FunctionTool[] = [
 
 export const APP_CLIENT_TOOL_NAMES = new Set(APP_CLIENT_TOOLS.map((tool) => tool.name));
 
+/** Only for written questions: what is said shows as a transcript, which needs no such reading back. */
+export const SENTENCE_TOOL: FunctionTool = {
+  ...appTool(
+    "show_sentence",
+    "Ukáže nahoře jednou větou, co jsi z celého rozhovoru pochopil. Zavolej jako první po každé zprávě uživatele.",
+    {
+      parts: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            text: {
+              type: "string",
+              description: "Kus věty i s předložkou, bez čárek a tečky na konci, např. „Večeře“, „v Brně“, „dnes v 19:00“, „do 300 Kč“.",
+            },
+            comma: { type: "boolean", description: "true, když za tímhle kusem má být čárka." },
+            assumed: { type: "boolean", description: "true, když to uživatel neřekl a domyslel sis to." },
+          },
+          required: ["text", "comma", "assumed"],
+          additionalProperties: false,
+        },
+        description: "Kusy věty v pořadí, v jakém se čtou. Prázdné, když uživatel nic nehledá, třeba když se ptá na podnik, který už vidí.",
+      },
+    },
+    ["parts"],
+  ),
+  // The app drops a sentence that misses anything
+  strict: true,
+};
+
 const GET_BUSINESS_DESCRIPTION =
   "Detail podniku: kdo ho doporučuje a proč, co si tam dát, kde je. Otevírací dobu z něj neříkej, na tu je check_opening.";
 
@@ -230,6 +261,19 @@ export const APP_LIVE_TOOLS: FunctionTool[] = [
   ...SESSION_TOOLS,
   ...APP_CLIENT_TOOLS,
 ];
+
+/** Nobody hangs up on a written question. */
+export const WRITTEN_TOOLS: FunctionTool[] = [
+  SENTENCE_TOOL,
+  ...APP_LIVE_TOOLS.filter((tool) => tool.name !== "end_call").map((tool) => (tool.name === "show_results" ? withNote(tool) : tool)),
+];
+
+/** A note that came only after the places would push them down under the finger. */
+function withNote(tool: FunctionTool): FunctionTool {
+  const parameters = tool.parameters as JsonRecord & { properties: JsonRecord };
+  const note = { type: "string", description: "Poznámka nad podniky, když nesplňují celou větu nebo když něco nevíme. Jinak vynech." };
+  return { ...tool, parameters: { ...parameters, properties: { ...parameters.properties, note } } };
+}
 
 export const APP_LIVE_TOOL_NAMES = new Set(APP_LIVE_TOOLS.map((tool) => tool.name));
 

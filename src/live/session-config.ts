@@ -350,11 +350,15 @@ export function currentTimeLine(now: Date = new Date()): string {
 }
 
 /** The backend answers from its own instructions, so it needs the date and the location said there. */
-export function appBackendInstructions(screen: string | null | undefined, hasLocation: boolean): string {
+export function appBackendInstructions(
+  screen: string | null | undefined,
+  hasLocation: boolean,
+  instructions = APP_BACKEND_INSTRUCTIONS,
+): string {
   const location = hasLocation
     ? "Přibližnou polohu uživatele nástroje znají, bez zadaného místa hledají kolem něj."
     : "Polohu uživatele neznáme.";
-  return backendInstructionsWithScreen(screen, `${APP_BACKEND_INSTRUCTIONS}\n\n${currentTimeLine()} ${location}`);
+  return backendInstructionsWithScreen(screen, `${instructions}\n\n${currentTimeLine()} ${location}`);
 }
 
 function locationLine(location: { latitude: number; longitude: number }): string {
@@ -401,6 +405,10 @@ function initialItems(context: LiveClientContext): InitialItem[] {
   return items;
 }
 
+export function backendModel(): string {
+  return process.env.LIVE_BACKEND_MODEL?.trim() || "gpt-6-luna";
+}
+
 export function buildSessionConfig(context: LiveClientContext): MediaSessionConfig {
   const input = initialItems(context);
   const forApp = usesAppTools(context);
@@ -413,7 +421,7 @@ export function buildSessionConfig(context: LiveClientContext): MediaSessionConf
     delegation: {
       type: "responses",
       responses: {
-        model: process.env.LIVE_BACKEND_MODEL?.trim() || "gpt-6-luna",
+        model: backendModel(),
         instructions: forApp
           ? appBackendInstructions(context.screen, Boolean(context.location))
           : backendInstructionsWithScreen(context.screen),

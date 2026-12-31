@@ -2,7 +2,7 @@ import type OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 
-import { currentTimeLine } from "./session-config.js";
+import { backendModel, currentTimeLine } from "./session-config.js";
 import { restaurantCallSchema } from "./restaurant-call.js";
 
 const OUTCOME_TIMEOUT_MS = 25_000;
@@ -95,7 +95,7 @@ export function withCheckedQuotes(raw: RawOutcome, { call, turns }: OutcomeReque
 export async function summarizeCall(client: OpenAI, { call, turns }: OutcomeRequest): Promise<CallOutcome> {
   const response = await client.responses.parse(
     {
-      model: process.env.LIVE_BACKEND_MODEL?.trim() || "gpt-6-luna",
+      model: backendModel(),
       store: false,
       max_output_tokens: OUTCOME_MAX_TOKENS,
       instructions: `${RULES}\n\n${currentTimeLine()}`,

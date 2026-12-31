@@ -1,4 +1,4 @@
-import { Hono, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import OpenAI from "openai";
@@ -22,6 +22,7 @@ import {
   LiveSessionLimitError,
   liveSessionCount,
 } from "./tool-session.js";
+import { getTextSession, SupersededError, TextSession, TextSessionError, type TextTurn } from "./text-session.js";
 import { LIVE_TOOL_NAMES } from "./tools.js";
 
 const SCREEN_MAX_CHARS = 600;
@@ -29,21 +30,25 @@ const QUESTION_MAX_CHARS = 300;
 /** An offer has a few kB and results over 12 000 characters are refused anyway. */
 const BODY_MAX_BYTES = 256 * 1024;
 
+const clientFields = {
+  location: z
+    .object({
+      latitude: z.number().min(-90).max(90),
+      longitude: z.number().min(-180).max(180),
+    })
+    .transform(roughLocation)
+    .optional(),
+  locale: z.string().max(35).optional(),
+  client: z.enum(["ios", "web"]).optional(),
+  screen: z.string().max(SCREEN_MAX_CHARS).optional(),
+};
+
 const sessionRequestSchema = z
   .object({
     provider: z.enum(["openai", "gemini"]).default("openai"),
     sdp: z.string().min(1).optional(),
     voice: z.string().optional(),
-    location: z
-      .object({
-        latitude: z.number().min(-90).max(90),
-        longitude: z.number().min(-180).max(180),
-      })
-      .transform(roughLocation)
-      .optional(),
-    locale: z.string().max(35).optional(),
-    client: z.enum(["ios", "web"]).optional(),
-    screen: z.string().max(SCREEN_MAX_CHARS).optional(),
+    ...clientFields,
     app_tools: z.number().int().nonnegative().optional(),
     question: z.string().trim().max(QUESTION_MAX_CHARS).optional(),
     call: restaurantCallSchema.optional(),
@@ -71,6 +76,10 @@ const questionRequestSchema = z.object({
   text: z.string().trim().min(1).max(QUESTION_MAX_CHARS),
 });
 
+const textRequestSchema = z.object({ ...clientFields, question: questionRequestSchema.shape.text });
+
+const textQuestionSchema = questionRequestSchema.extend({ screen: clientFields.screen });
+
 const toolRequestSchema = z.object({
   name: z.string().min(1).max(64),
   args: z.union([z.record(z.string(), z.unknown()), z.string()]).optional(),
@@ -82,6 +91,8 @@ const clientResultSchema = z.object({
   call_id: z.string().min(1).max(128),
   result: z.record(z.string(), z.unknown()),
 });
+
+const textResultsSchema = z.object({ results: z.array(clientResultSchema).min(1).max(8) });
 
 const liveEnabled = (): boolean => process.env.LIVE_ENABLED !== "false";
 
@@ -105,9 +116,8 @@ const requireAccessCode: MiddlewareHandler = async (c, next) => {
 };
 
 function upstreamStatus(status: number | undefined): ContentfulStatusCode {
-  // To the client 401 means its own access code, not our key
-  if (status === 401) return 502;
-  if (typeof status === "number" && status >= 400 && status <= 599) {
+  // To the client the other 4xx mean its own request: 401 a wrong access code, 404 a forgotten session
+  if (status === 429 || (typeof status === "number" && status >= 500 && status <= 599)) {
     return status as ContentfulStatusCode;
   }
   return 502;
@@ -128,6 +138,21 @@ function isBillingError(error: InstanceType<typeof OpenAI.APIError>): boolean {
   return BILLING_CODES.has(error.code ?? "") || BILLING_CODES.has(error.type ?? "");
 }
 
+function openaiFailure(c: Context, error: unknown, action: string, message: string): Response {
+  if (error instanceof LiveSessionLimitError) {
+    console.warn(`[live] rejected: ${error.message}`);
+    return c.json({ error: "Too many concurrent sessions.", detail: error.message }, 429);
+  }
+  if (error instanceof OpenAI.APIError) {
+    console.error(`[live] ${action} failed ${error.status ?? "?"} ${error.code ?? error.type ?? ""}`);
+    if (isBillingError(error)) return c.json({ error: "provider_billing" }, 503);
+    return c.json({ error: message, detail: error.message }, upstreamStatus(error.status));
+  }
+  const detail = error instanceof Error ? error.message : String(error);
+  console.error(`[live] ${action} failed (${error instanceof Error ? error.name : "unknown"})`);
+  return c.json({ error: message, detail }, 502);
+}
+
 export const liveRoutes = new Hono();
 
 liveRoutes.use("/live/*", async (c, next) => {
@@ -138,6 +163,9 @@ liveRoutes.use("/live/*", async (c, next) => {
 liveRoutes.use("/live/session", requireAccessCode);
 liveRoutes.use("/live/session/*", requireAccessCode);
 liveRoutes.use("/live/session/*", bodyLimit({ maxSize: BODY_MAX_BYTES }));
+
+liveRoutes.use("/live/text", requireAccessCode, bodyLimit({ maxSize: BODY_MAX_BYTES }));
+liveRoutes.use("/live/text/*", requireAccessCode, bodyLimit({ maxSize: BODY_MAX_BYTES }));
 
 liveRoutes.use("/live/outcome", requireAccessCode, bodyLimit({ maxSize: BODY_MAX_BYTES }));
 
@@ -230,23 +258,7 @@ liveRoutes.post("/live/session", async (c) => {
     const { result } = await LiveConciergeSession.create(parsed.data.sdp as string, clientContext);
     return c.json(result, 201);
   } catch (error) {
-    if (error instanceof LiveSessionLimitError) {
-      console.warn(`[live] rejected: ${error.message}`);
-      return c.json({ error: "Too many concurrent sessions.", detail: error.message }, 429);
-    }
-    if (error instanceof OpenAI.APIError) {
-      console.error(`[live] session create failed ${error.status ?? "?"} ${error.code ?? error.type ?? ""}`);
-      if (isBillingError(error)) {
-        return c.json({ error: "provider_billing" }, 503);
-      }
-      return c.json(
-        { error: "Live session creation failed.", detail: error.message },
-        upstreamStatus(error.status),
-      );
-    }
-    const detail = error instanceof Error ? error.message : String(error);
-    console.error(`[live] session create failed (${error instanceof Error ? error.name : "unknown"})`);
-    return c.json({ error: "Live session creation failed.", detail }, 502);
+    return openaiFailure(c, error, "session create", "Live session creation failed.");
   }
 });
 
@@ -340,6 +352,61 @@ liveRoutes.post("/live/session/:id/client-result", async (c) => {
 
   session.state.deliverClientResult(parsed.data.call_id, parsed.data.result);
   return c.body(null, 204);
+});
+
+async function textTurn(c: Context, session: TextSession, turn: () => Promise<TextTurn>): Promise<Response> {
+  try {
+    return c.json({ session: { id: session.id }, ...(await turn()) }, 200);
+  } catch (error) {
+    if (error instanceof SupersededError) return c.json({ error: "superseded" }, 409);
+    if (error instanceof TextSessionError) {
+      console.warn(`[text ${session.id.slice(-6)}] ${error.message}`);
+      return c.json({ error: error.message }, 422);
+    }
+    return openaiFailure(c, error, "text", "The question could not be answered.");
+  }
+}
+
+/** A written question. The answer says what the app should look up next, or how it ended. */
+liveRoutes.post("/live/text", async (c) => {
+  const parsed = textRequestSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return c.json({ error: "Invalid request body.", detail: z.prettifyError(parsed.error) }, 400);
+  }
+  if (!process.env.OPENAI_API_KEY?.trim()) {
+    return c.json({ error: "OPENAI_API_KEY is not set on the server." }, 503);
+  }
+  const { question, ...context } = parsed.data;
+  let session: TextSession;
+  try {
+    session = TextSession.create(openaiClient(), context);
+  } catch (error) {
+    return openaiFailure(c, error, "text", "The question could not be answered.");
+  }
+  const response = await textTurn(c, session, async () => session.ask(question));
+  // The app has no id to come back with
+  if (!response.ok) session.end();
+  return response;
+});
+
+liveRoutes.post("/live/text/:id/question", async (c) => {
+  const session = getTextSession(c.req.param("id"));
+  if (!session?.takesQuestions) return c.json({ error: "Unknown session." }, 404);
+  const parsed = textQuestionSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return c.json({ error: "Invalid request body.", detail: z.prettifyError(parsed.error) }, 400);
+  }
+  return textTurn(c, session, async () => session.ask(parsed.data.text, parsed.data.screen));
+});
+
+liveRoutes.post("/live/text/:id/results", async (c) => {
+  const session = getTextSession(c.req.param("id"));
+  if (!session) return c.json({ error: "Unknown session." }, 404);
+  const parsed = textResultsSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return c.json({ error: "Invalid request body.", detail: z.prettifyError(parsed.error) }, 400);
+  }
+  return textTurn(c, session, async () => session.answer(parsed.data.results));
 });
 
 /** What a finished call to a restaurant means for the guest. */
