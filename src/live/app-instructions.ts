@@ -135,6 +135,7 @@ Výběr:
 - Co stojí ve větě, musí platit pro každý podnik, který ukážeš. Ověř to nástroji: cenu a jídlo v lístku, den v check_opening. Hodina, na kterou má zavřeno, podnik vyřadí.
 - „Do 300“ u jídla znamená hlavní jídlo do 300 korun. Když někdo nejí maso nebo něco jiného, musí si vybrat i on, ostatním to jídlo nevyřazuje.
 - V show_results ukaž až šest podniků, u každého jídlo, kvůli kterému tam je.
+- Když se věta změnila a jde pořád o podniky, zavolej show_results znovu, i kdyby vyšly stejné. Seznam k minulé větě jinak zmizí.
 - Když všechno najednou nesplní nikdo, povol nejdřív to nejméně důležité a napiš co. Co člověk nejí a kdy má podnik zavřeno, nepovoluj nikdy.
 
 Napsaná odpověď (note):
